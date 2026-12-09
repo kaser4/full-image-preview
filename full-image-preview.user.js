@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Full Image Preview
 // @namespace    kaser.full-image-preview
-// @version      0.3.3
+// @version      0.3.4
 // @description  Scan and save sites to preview larger images by hovering over thumbnails.
 // @match        http://*/*
 // @match        https://*/*
@@ -66,6 +66,7 @@
       imageRecords = undefined;
       const direct = [];
       const linked = [];
+      const controls = [...document.querySelectorAll(pictureControlSelector)].map(pictureControl).filter(Boolean);
       for (const img of document.images) {
         if (!isThumbnail(img)) continue;
         const urls = imageCandidates(img);
@@ -73,7 +74,7 @@
         if (urls.length) direct.push({ img, urls, page });
         else if (page) linked.push({ img, urls, page });
       }
-      const sample = [...direct, ...linked].slice(0, 8);
+      const sample = [...controls.slice(0, 4), ...direct, ...linked, ...controls.slice(4)].slice(0, 8);
       const signal = AbortSignal.timeout(15000);
       const results = await Promise.all(sample.map((item) => verifyThumbnail(item, signal)));
       const verified = results.filter(Boolean).length;
@@ -314,6 +315,33 @@
     return url.href;
   }
 
+  const pictureControlSelector = 'a[href], button, [role="button"], input[type="button"]';
+
+  function pictureControl(element) {
+    if (!element) return null;
+    const label = (element.textContent.trim() || element.getAttribute('aria-label') || element.value || '').trim();
+    if (!/^(?:(?:pics?|photos?|images?)\s*\d+|(?:view|show|open)\s+(?:full\s+)?(?:image|photo|picture))$/i.test(label)) return null;
+    const urls = [];
+    let page = '';
+    const addresses = ['data-full', 'data-image', 'data-src', 'data-photo', 'href', 'data-href', 'data-url']
+      .map((name) => element.getAttribute(name));
+    const inlineUrl = element.getAttribute('onclick')?.match(/['"](https?:\/\/[^'"\s]+)['"]/i)?.[1];
+    if (inlineUrl) addresses.push(inlineUrl);
+    for (const address of addresses) {
+      const url = imageUrl(address);
+      if (!url) continue;
+      if (/\.(?:jpe?g|png|webp|avif|gif|bmp)$/i.test(url.pathname)) {
+        urls.push(largerUrl(url) || url.href, url.href);
+      } else if (!page && url.origin === location.origin &&
+          (url.pathname !== location.pathname || url.search !== location.search)) {
+        url.hash = '';
+        page = url.href;
+      }
+    }
+    if (!urls.length && !page) return null;
+    return { img: element, urls: [...new Set(urls)], page };
+  }
+
   async function readLinkedImages(url, img, signal) {
     let doc = linkedPages.get(url);
     if (!doc) {
@@ -323,15 +351,18 @@
       if (linkedPages.size >= 12) linkedPages.delete(linkedPages.keys().next().value);
       linkedPages.set(url, doc);
     }
-    const thumb = imageUrl(img.currentSrc || img.getAttribute('src'));
+    const thumb = img instanceof HTMLImageElement ? imageUrl(img.currentSrc || img.getAttribute('src')) : null;
     const matched = thumb && readImageRecords(doc, url).get(assetKey(thumb));
     if (matched?.length) return matched;
-    return [...doc.querySelectorAll('meta[property="og:image"], meta[property="og:image:secure_url"], link[rel="image_src"]')]
-      .map((element) => imageUrl(element.content || element.getAttribute('href'), url)?.href)
+    const selector = img instanceof HTMLImageElement ? '' :
+      ', img#imageid, img#image, img.image-img, img.image-center, img.pic, main figure img:only-child';
+    return [...doc.querySelectorAll('meta[property="og:image"], meta[property="og:image:secure_url"], link[rel="image_src"]' + selector)]
+      .map((element) => imageUrl(element.content || element.getAttribute('href') || element.getAttribute('src'), url)?.href)
       .filter(Boolean);
   }
 
   function isLargerImage(img, source, image, url) {
+    if (!(img instanceof HTMLImageElement)) return image.naturalWidth >= 32 && image.naturalHeight >= 32;
     const candidate = imageUrl(url);
     const canonical = source && candidate?.href === largerUrl(source) && /\._V1_\.jpg$/i.test(candidate.pathname);
     return image.naturalWidth > 0 && (canonical ||
@@ -542,16 +573,18 @@
       position();
       return;
     }
-    const img = document.elementsFromPoint(x, y).find((element) =>
+    const elements = document.elementsFromPoint(x, y);
+    const control = pictureControl(elements[0]?.closest(pictureControlSelector));
+    const img = control?.img || elements.find((element) =>
       element instanceof HTMLImageElement && isThumbnail(element));
     if (img === target) return;
     clearTimeout(timer);
     target = img;
     if (!img) return;
     timer = setTimeout(() => {
-      if (!img.isConnected || !document.elementsFromPoint(x, y).includes(img)) return;
-      const urls = imageCandidates(img);
-      const page = linkedPage(img);
+      if (!img.isConnected || !document.elementsFromPoint(x, y).some((element) => img.contains(element))) return;
+      const urls = control ? control.urls : imageCandidates(img);
+      const page = control ? control.page : linkedPage(img);
       if (urls.length || page) show(img, urls, page);
     }, Math.round(GM_getValue('hoverDelaySeconds', 0.3) * 1000));
   }, { passive: true });
