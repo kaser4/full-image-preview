@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Full Image Preview
 // @namespace    kaser.full-image-preview
-// @version      0.2.2
+// @version      0.2.3
 // @description  Scan and save sites to preview larger images by hovering over thumbnails.
 // @match        http://*/*
 // @match        https://*/*
@@ -71,10 +71,17 @@
     }
   }
 
+  function isImdbImage(url) {
+    return url?.protocol === 'https:' &&
+      /(^|\.)(media-amazon\.com|media-imdb\.com|ssl-images-amazon\.com|images-amazon\.com)$/i.test(url.hostname) &&
+      /^\/images\/[MI]\//.test(url.pathname) &&
+      !/nopicture|no-poster|placeholder|sprite/i.test(url.pathname);
+  }
+
   function largerUrl(source) {
     const url = new URL(source.href);
     if (/(^|\.)(media-amazon\.com|media-imdb\.com|ssl-images-amazon\.com|images-amazon\.com)$/i.test(url.hostname)) {
-      if (/^\/images\/M\//.test(url.pathname)) {
+      if (/^\/images\/M\//.test(url.pathname) || (imdb && isImdbImage(url))) {
         url.pathname = url.pathname.replace(/\._[^/]+\.(?:jpe?g|png|webp|avif|gif)$/i, '._V1_.jpg');
       } else if (/^\/images\/I\//.test(url.pathname)) {
         url.pathname = url.pathname.replace(/\._(?:AC|SX|SY|SL|SS|SR|UL|UX|UY|CR|QL|FM)[^/]*(\.[a-z0-9]+)$/i, '$1');
@@ -120,8 +127,7 @@
 
     const larger = [...new Set(candidates.filter((url) => url && url !== primary?.href))];
     if (larger.length) return larger;
-    if (primary && imdb && /(^|\.)(media-amazon\.com|media-imdb\.com|ssl-images-amazon\.com)$/i.test(primary.hostname) &&
-        /^\/images\/[MI]\//.test(primary.pathname)) return [primary.href];
+    if (imdb && isImdbImage(primary)) return [primary.href];
     return [];
   }
 
@@ -169,7 +175,10 @@
     image.addEventListener('load', () => {
       if (preview?.image !== image) return;
       const larger = image.naturalWidth * image.naturalHeight > thumbnailWidth * thumbnailHeight;
-      if (!larger && !(imdb && urls[index] === displayedSource)) {
+      const candidate = imageUrl(urls[index]);
+      const imdbOriginal = imdb && isImdbImage(candidate) &&
+        (candidate.href === displayedSource || /\._V1_\.jpg$/i.test(candidate.pathname));
+      if (!larger && !imdbOriginal) {
         tryNext();
         return;
       }
