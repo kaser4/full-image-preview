@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Full Image Preview
 // @namespace    kaser.full-image-preview
-// @version      0.3.1
+// @version      0.3.2
 // @description  Scan and save sites to preview larger images by hovering over thumbnails.
 // @match        http://*/*
 // @match        https://*/*
@@ -29,7 +29,9 @@
 
   let settingsHost;
   let enabled = savedSites().includes(site);
-  GM_registerMenuCommand('Settings', openSettings);
+  const verifiedImages = new WeakMap();
+  GM_registerMenuCommand('Scan this page', () => openSettings(true));
+  GM_registerMenuCommand('Settings', () => openSettings(false));
 
   function validHostname(value) {
     return typeof value === 'string' && !!value && imageUrl('https://' + value + '/')?.hostname === value;
@@ -54,7 +56,7 @@
     }
   }
 
-  function openSettings() {
+  function openSettings(scanMode) {
     if (settingsHost) return;
     close();
     target = undefined;
@@ -64,6 +66,7 @@
     shadow.innerHTML = `
       <style>
         :host { all: initial; }
+        [hidden] { display: none !important; }
         dialog { box-sizing: border-box; width: min(620px, calc(100vw - 28px)); max-height: calc(100dvh - 32px);
           margin: auto; padding: 0; overflow: auto; border: 1px solid #33435e; border-radius: 20px;
           color: #edf3ff; background: #101a2b; color-scheme: dark; box-shadow: 0 24px 88px #050b19b8;
@@ -95,20 +98,20 @@
         footer { min-height: 21px; padding: 0 17px 14px; color: #c7dbf8; overflow-wrap: anywhere; }
       </style>
       <dialog aria-labelledby="preview-heading">
-        <header><div><h1 id="preview-heading">Full Image Preview</h1><p>Settings</p></div><button id="close" type="button">Close</button></header>
+        <header><div><h1 id="preview-heading">Full Image Preview</h1><p id="view-title"></p></div><button id="close" type="button">Close</button></header>
         <main>
-          <section><div class="row"><h2>Current site</h2><p id="current"></p></div>
+          <section id="scan-section" hidden><div class="row"><h2>Current site</h2><p id="current"></p></div>
             <div class="row actions"><button id="scan" type="button" class="primary">Scan this page</button>
               <button id="save-site" type="button" hidden>Save site</button></div>
             <p id="scan-result" role="status"></p>
           </section>
-          <section class="row"><label for="delay"><strong>Hover delay</strong></label>
+          <section class="row settings-only"><label for="delay"><strong>Hover delay</strong></label>
             <div><input id="delay" type="number" min="0" max="10" step="any" required> seconds</div>
           </section>
-          <section><div class="row"><h2>Saved sites</h2><p id="site-count"></p></div>
+          <section class="settings-only"><div class="row"><h2>Saved sites</h2><p id="site-count"></p></div>
             <ul id="sites"></ul>
           </section>
-          <section><h2>Backup and restore</h2><div class="row actions">
+          <section class="settings-only"><h2>Backup and restore</h2><div class="row actions">
             <button id="backup" type="button">Save backup...</button><button id="restore" type="button">Restore from file...</button>
             <input id="file" type="file" accept=".json,application/json" hidden>
           </div></section>
@@ -123,6 +126,13 @@
     const delay = get('delay');
     const file = get('file');
     const list = get('sites');
+    const scan = get('scan');
+    const scanController = new AbortController();
+    get('view-title').textContent = scanMode ? 'Page scan' : 'Settings';
+    get('scan-section').hidden = !scanMode;
+    if (scanMode) {
+      for (const section of shadow.querySelectorAll('.settings-only')) section.hidden = true;
+    }
     delay.value = String(GM_getValue('hoverDelaySeconds', 0.3));
 
     function refreshSites() {
@@ -151,20 +161,35 @@
       }
     }
 
-    get('scan').addEventListener('click', () => {
+    async function scanPage() {
       imageRecords = undefined;
-      let direct = 0;
-      let linked = 0;
+      saveSite.hidden = true;
+      scan.disabled = true;
+      scanResult.textContent = 'Checking image links...';
+      const matches = [];
       for (const img of document.images) {
         if (!isThumbnail(img)) continue;
-        if (imageCandidates(img).length) direct += 1;
-        else if (linkedPage(img)) linked += 1;
+        const urls = imageCandidates(img);
+        const page = linkedPage(img);
+        if (urls.length || page) matches.push({ img, urls, page });
       }
-      saveSite.hidden = enabled || !direct && !linked;
-      scanResult.textContent = direct || linked
-        ? direct + ' image candidates and ' + linked + ' linked thumbnails. Images are verified on hover.'
-        : 'No larger-image candidates found. Scroll to load more thumbnails and scan again.';
-    });
+      const ordered = [...matches.filter(({ urls }) => urls.length), ...matches.filter(({ urls }) => !urls.length)];
+      const sample = ordered.slice(0, 8);
+      const results = await Promise.all(sample.map((item) => verifyThumbnail(item, scanController.signal)));
+      if (scanController.signal.aborted) return;
+      const verified = results.filter(Boolean).length;
+      scan.disabled = false;
+      saveSite.hidden = enabled || !verified;
+      if (verified) {
+        scanResult.textContent = 'Verified larger images for ' + verified + ' of ' + sample.length +
+          ' checked thumbnails. ' + matches.length + ' candidates on this page.';
+      } else {
+        scanResult.textContent = matches.length
+          ? 'No larger image verified in ' + sample.length + ' checked thumbnails (' + matches.length + ' candidates).'
+          : 'No image links found. Load more thumbnails and scan again.';
+      }
+    }
+    scan.addEventListener('click', scanPage);
     saveSite.addEventListener('click', () => {
       GM_setValue('savedSites', [...new Set([...savedSites(), site])]);
       saveSite.hidden = true;
@@ -199,12 +224,14 @@
     });
     get('close').addEventListener('click', () => dialog.close());
     dialog.addEventListener('close', () => {
+      scanController.abort();
       host.remove();
       settingsHost = undefined;
     });
     refreshSites();
     document.documentElement.append(host);
     dialog.showModal();
+    if (scanMode) scanPage();
   }
 
   function imageUrl(raw, base = document.baseURI) {
@@ -298,6 +325,63 @@
       .filter(Boolean);
   }
 
+  function isLargerImage(img, source, image, url) {
+    const candidate = imageUrl(url);
+    const canonical = source && candidate?.href === largerUrl(source) && /\._V1_\.jpg$/i.test(candidate.pathname);
+    return image.naturalWidth > 0 && (canonical ||
+      image.naturalWidth * image.naturalHeight > (img.naturalWidth || img.width) * (img.naturalHeight || img.height));
+  }
+
+  function probeImage(url, thumbnail, source, signal) {
+    if (signal.aborted) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const image = new Image();
+      function finish(valid) {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', stop);
+        image.onload = null;
+        image.onerror = null;
+        if (!valid) image.removeAttribute('src');
+        resolve(valid);
+      }
+      const stop = () => finish(false);
+      const timer = setTimeout(stop, 3000);
+      signal.addEventListener('abort', stop, { once: true });
+      image.onload = () => finish(isLargerImage(thumbnail, source, image, url));
+      image.onerror = stop;
+      image.src = url;
+    });
+  }
+
+  function preferLinkedPage(source, urls) {
+    return !urls.length || (source && urls[0] === largerUrl(source) &&
+      /\._(?:AC|SX|SY|SL|SS|SR|UL|UX|UY|CR|QL|FM)/i.test(source.pathname));
+  }
+
+  async function verifyThumbnail({ img, urls, page }, signal) {
+    const source = imageUrl(img.currentSrc || img.getAttribute('src'));
+    async function check(candidates) {
+      for (const url of candidates.slice(0, 2)) {
+        if (url !== source?.href && await probeImage(url, img, source, signal)) {
+          verifiedImages.set(img, { source: source?.href, url });
+          return true;
+        }
+      }
+      return false;
+    }
+    async function checkPage() {
+      if (!page || signal.aborted) return false;
+      try {
+        return await check(await readLinkedImages(page, img, AbortSignal.any([signal, AbortSignal.timeout(4000)])));
+      } catch {
+        return false;
+      }
+    }
+    return preferLinkedPage(source, urls)
+      ? await checkPage() || await check(urls)
+      : await check(urls) || await checkPage();
+  }
+
   function imageCandidates(img) {
     const sources = [img.currentSrc, img.getAttribute('src'), img.getAttribute('data-src')]
       .map((raw) => imageUrl(raw)).filter(Boolean);
@@ -330,8 +414,9 @@
     responsive.sort((a, b) => b.width - a.width);
     candidates.push(...responsive.map(({ url }) => url.href));
 
-    const larger = [...new Set(candidates.filter((url) => url && url !== primary?.href))];
-    return larger;
+    const verified = verifiedImages.get(img);
+    if (verified && verified.source === primary?.href) candidates.unshift(verified.url);
+    return [...new Set(candidates.filter((url) => url && url !== primary?.href))];
   }
 
   function position() {
@@ -371,8 +456,6 @@
     loading.textContent = 'Loading image...';
     loading.style.cssText = 'position:fixed;top:16px;left:50%;transform:translateX(-50%);padding:8px 12px;border-radius:6px;background:#202124;color:#fff;font:14px system-ui,sans-serif;pointer-events:none;';
     let index = 0;
-    const thumbnailWidth = img.naturalWidth || img.width;
-    const thumbnailHeight = img.naturalHeight || img.height;
     const source = imageUrl(img.currentSrc || img.getAttribute('src'));
     const controller = new AbortController();
     preview = { host, image, scale: 1, controller };
@@ -400,10 +483,7 @@
       else close();
     }
     function hasLargerImage() {
-      const candidate = imageUrl(urls[index]);
-      const canonical = source && candidate?.href === largerUrl(source) && /\._V1_\.jpg$/i.test(candidate.pathname);
-      return image.naturalWidth > 0 && (canonical ||
-        image.naturalWidth * image.naturalHeight > thumbnailWidth * thumbnailHeight);
+      return isLargerImage(img, source, image, urls[index]);
     }
     function revealImage() {
       position();
@@ -436,8 +516,7 @@
     shadow.append(image, loading);
     document.body.append(host);
     if (typeof host.showPopover === 'function') host.showPopover();
-    if (page && (!urls.length || (source && urls[0] === largerUrl(source) &&
-        /\._(?:AC|SX|SY|SL|SS|SR|UL|UX|UY|CR|QL|FM)/i.test(source.pathname)))) {
+    if (page && preferLinkedPage(source, urls)) {
       urls = [...new Set([...await linkedCandidates(), ...urls])];
     }
     if (preview?.image !== image) return;
