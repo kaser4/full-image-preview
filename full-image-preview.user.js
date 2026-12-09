@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Full Image Preview
 // @namespace    kaser.full-image-preview
-// @version      0.3.4
+// @version      0.3.5
 // @description  Scan and save sites to preview larger images by hovering over thumbnails.
 // @match        http://*/*
 // @match        https://*/*
@@ -10,6 +10,8 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
+// @grant        GM_xmlhttpRequest
+// @connect      *
 // @noframes
 // ==/UserScript==
 
@@ -253,6 +255,10 @@
 
   function largerUrl(source) {
     const url = new URL(source.href);
+    if (/^t\d+\./i.test(url.hostname) && /^\/thumbs\/\d+\/[^/]+\.(?:jpe?g|png|webp|avif|gif)$/i.test(url.pathname)) {
+      url.hostname = url.hostname.replace(/^t(\d+)\./i, 'img$1.');
+      url.pathname = url.pathname.replace(/^\/thumbs\//, '/images/');
+    }
     url.pathname = url.pathname
       .replace(/\._V1_[^/]+\.(?:jpe?g|png|webp|avif|gif)$/i, '._V1_.jpg')
       .replace(/\._(?:AC|SX|SY|SL|SS|SR|UL|UX|UY|CR|QL|FM)[^/]*(\.[a-z0-9]+)$/i, '$1')
@@ -309,6 +315,7 @@
 
   function linkedPage(img) {
     const url = imageUrl(img.closest('a[href]')?.href);
+    if (isImageViewer(url)) return url.href;
     if (!url || url.origin !== location.origin || url.pathname === location.pathname ||
         /\.(?:jpe?g|png|webp|avif|gif|bmp|svg|pdf|zip)$/i.test(url.pathname)) return '';
     url.hash = '';
@@ -316,6 +323,9 @@
   }
 
   const pictureControlSelector = 'a[href], button, [role="button"], input[type="button"]';
+  function isImageViewer(url) {
+    return !!url && /^\/(?:show|view)\/[^?#]+\.(?:jpe?g|png|webp|avif|gif)$/i.test(url.pathname);
+  }
 
   function pictureControl(element) {
     if (!element) return null;
@@ -330,7 +340,9 @@
     for (const address of addresses) {
       const url = imageUrl(address);
       if (!url) continue;
-      if (/\.(?:jpe?g|png|webp|avif|gif|bmp)$/i.test(url.pathname)) {
+      if (isImageViewer(url)) {
+        page ||= url.href;
+      } else if (/\.(?:jpe?g|png|webp|avif|gif|bmp)$/i.test(url.pathname)) {
         urls.push(largerUrl(url) || url.href, url.href);
       } else if (!page && url.origin === location.origin &&
           (url.pathname !== location.pathname || url.search !== location.search)) {
@@ -345,20 +357,53 @@
   async function readLinkedImages(url, img, signal) {
     let doc = linkedPages.get(url);
     if (!doc) {
-      const response = await fetch(url, { credentials: 'omit', redirect: 'error', signal });
-      if (!response.ok || !response.headers.get('content-type')?.includes('text/html')) return [];
-      doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+      const target = imageUrl(url);
+      let html;
+      if (target.origin === location.origin) {
+        const response = await fetch(url, { credentials: 'omit', redirect: 'error', signal });
+        if (!response.ok || !response.headers.get('content-type')?.includes('text/html')) return [];
+        html = await response.text();
+      } else {
+        if (!isImageViewer(target) || typeof GM_xmlhttpRequest !== 'function' || signal.aborted) return [];
+        html = await new Promise((resolve) => {
+          let request;
+          const complete = (body) => {
+            signal.removeEventListener('abort', abort);
+            resolve(body);
+          };
+          const abort = () => {
+            request?.abort();
+            complete('');
+          };
+          signal.addEventListener('abort', abort, { once: true });
+          request = GM_xmlhttpRequest({
+            method: 'GET', url, anonymous: true, timeout: 4000,
+            onload: (response) => complete(response.status === 200 &&
+              imageUrl(response.finalUrl || url)?.origin === target.origin &&
+              /content-type:\s*text\/html/i.test(response.responseHeaders || '') ? response.responseText : ''),
+            onerror: () => complete(''), onabort: () => complete(''), ontimeout: () => complete(''),
+          });
+        });
+      }
+      if (!html) return [];
+      doc = new DOMParser().parseFromString(html, 'text/html');
       if (linkedPages.size >= 12) linkedPages.delete(linkedPages.keys().next().value);
       linkedPages.set(url, doc);
     }
     const thumb = img instanceof HTMLImageElement ? imageUrl(img.currentSrc || img.getAttribute('src')) : null;
-    const matched = thumb && readImageRecords(doc, url).get(assetKey(thumb));
-    if (matched?.length) return matched;
-    const selector = img instanceof HTMLImageElement ? '' :
-      ', img#imageid, img#image, img.image-img, img.image-center, img.pic, main figure img:only-child';
-    return [...doc.querySelectorAll('meta[property="og:image"], meta[property="og:image:secure_url"], link[rel="image_src"]' + selector)]
-      .map((element) => imageUrl(element.content || element.getAttribute('href') || element.getAttribute('src'), url)?.href)
-      .filter(Boolean);
+    const records = readImageRecords(doc, url);
+    const matched = thumb && records.get(assetKey(thumb));
+    const images = isImageViewer(imageUrl(url)) || !(img instanceof HTMLImageElement)
+      ? [...doc.querySelectorAll('img#imageid, img#image, img.image-img, img.image-center, img.pic, main figure img:only-child')]
+          .map((element) => imageUrl(element.getAttribute('src'), url)?.href).filter(Boolean)
+      : [];
+    const meta = [...doc.querySelectorAll('meta[property="og:image"], meta[property="og:image:secure_url"], link[rel="image_src"]')]
+      .map((element) => imageUrl(element.content || element.getAttribute('href'), url)).filter(Boolean);
+    const candidateUrls = [...(matched || []), ...images, ...meta.flatMap((image) => {
+      const larger = largerUrl(image);
+      return larger ? [larger] : [image.href];
+    })];
+    return [...new Set(candidateUrls)];
   }
 
   function isLargerImage(img, source, image, url) {
@@ -420,7 +465,8 @@
   }
 
   function imageCandidates(img) {
-    const sources = [img.currentSrc, img.getAttribute('src'), img.getAttribute('data-src')]
+    const sources = [img.currentSrc, img.getAttribute('src'), img.getAttribute('data-src'),
+      img.getAttribute('data-lazy-src'), img.getAttribute('data-url')]
       .map((raw) => imageUrl(raw)).filter(Boolean);
     const primary = sources[0];
     if (primary && /nopicture|no-poster|placeholder|sprite/i.test(primary.pathname)) return [];
@@ -429,7 +475,7 @@
       'data-hires', 'data-old-hires', 'data-a-hires', 'data-zoom-hires', 'data-hires-replacement']
       .map((name) => imageUrl(img.getAttribute(name)));
     const link = imageUrl(img.closest('a[href]')?.href);
-    if (link && /\.(?:jpe?g|png|webp|avif|gif|bmp)$/i.test(link.pathname)) explicit.unshift(link);
+    if (link && !isImageViewer(link) && /\.(?:jpe?g|png|webp|avif|gif|bmp)$/i.test(link.pathname)) explicit.unshift(link);
 
     if (!imageRecords || recordsPage !== location.href) {
       imageRecords = readImageRecords(document, document.baseURI);
