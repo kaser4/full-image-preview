@@ -1,12 +1,12 @@
 // ==UserScript==
-// @name         IMDb Original Image Preview
-// @namespace    kaser.imdb-original-image-preview
-// @version      0.1.0
-// @description  Hover IMDb photos and posters to preview the largest available image.
+// @name         Full Image Preview
+// @namespace    kaser.full-image-preview
+// @version      0.1.1
+// @description  Hover image thumbnails to preview the largest available image. Initial support: IMDb.
 // @match        https://imdb.com/*
 // @match        https://*.imdb.com/*
-// @updateURL    https://raw.githubusercontent.com/kaser4/imdb-original-image-preview/main/imdb-original-image-preview.user.js
-// @downloadURL  https://raw.githubusercontent.com/kaser4/imdb-original-image-preview/main/imdb-original-image-preview.user.js
+// @updateURL    https://raw.githubusercontent.com/kaser4/full-image-preview/main/full-image-preview.user.js
+// @downloadURL  https://raw.githubusercontent.com/kaser4/full-image-preview/main/full-image-preview.user.js
 // @grant        none
 // @noframes
 // ==/UserScript==
