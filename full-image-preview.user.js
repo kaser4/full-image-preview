@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Full Image Preview
 // @namespace    kaser.full-image-preview
-// @version      0.3.2
+// @version      0.3.3
 // @description  Scan and save sites to preview larger images by hovering over thumbnails.
 // @match        http://*/*
 // @match        https://*/*
@@ -28,10 +28,70 @@
   const linkedPages = new Map();
 
   let settingsHost;
+  let refreshSettings;
+  let scanToast;
+  let toastTimer;
+  let scanning = false;
   let enabled = savedSites().includes(site);
   const verifiedImages = new WeakMap();
-  GM_registerMenuCommand('Scan this page', () => openSettings(true));
-  GM_registerMenuCommand('Settings', () => openSettings(false));
+  GM_registerMenuCommand('Scan this page', scanPage);
+  GM_registerMenuCommand('Settings', openSettings);
+
+  function showScanHint(message, duration = 5500) {
+    clearTimeout(toastTimer);
+    scanToast?.remove();
+    const host = document.createElement('div');
+    host.style.cssText = 'position:fixed;bottom:18px;right:18px;z-index:2147483647;pointer-events:none;';
+    const shadow = host.attachShadow({ mode: 'closed' });
+    const note = document.createElement('div');
+    note.setAttribute('role', 'status');
+    note.style.cssText = 'box-sizing:border-box;max-width:min(370px,calc(100vw - 36px));padding:10px 14px;border:1px solid #456080;border-radius:10px;background:#152238;color:#edf3ff;font:14px/1.4 system-ui,sans-serif;box-shadow:0 6px 24px #0006;overflow-wrap:anywhere;';
+    note.textContent = message;
+    shadow.append(note);
+    document.documentElement.append(host);
+    scanToast = host;
+    if (duration) {
+      toastTimer = setTimeout(() => {
+        host.remove();
+        scanToast = undefined;
+      }, duration);
+    }
+  }
+
+  async function scanPage() {
+    if (scanning) return;
+    scanning = true;
+    showScanHint('Checking image links...', 0);
+    try {
+      imageRecords = undefined;
+      const direct = [];
+      const linked = [];
+      for (const img of document.images) {
+        if (!isThumbnail(img)) continue;
+        const urls = imageCandidates(img);
+        const page = linkedPage(img);
+        if (urls.length) direct.push({ img, urls, page });
+        else if (page) linked.push({ img, urls, page });
+      }
+      const sample = [...direct, ...linked].slice(0, 8);
+      const signal = AbortSignal.timeout(15000);
+      const results = await Promise.all(sample.map((item) => verifyThumbnail(item, signal)));
+      const verified = results.filter(Boolean).length;
+      if (!verified) {
+        showScanHint(sample.length ? 'No larger image verified in ' + sample.length + ' checked thumbnails.'
+          : 'No image links found on this page.');
+        return;
+      }
+      GM_setValue('savedSites', [...new Set([...savedSites(), site])]);
+      enabled = true;
+      refreshSettings?.();
+      showScanHint('Saved ' + site + '. Verified larger images: ' + verified + ' of ' + sample.length + ' checked.');
+    } catch {
+      showScanHint('Could not finish scanning this page.');
+    } finally {
+      scanning = false;
+    }
+  }
 
   function validHostname(value) {
     return typeof value === 'string' && !!value && imageUrl('https://' + value + '/')?.hostname === value;
@@ -56,7 +116,7 @@
     }
   }
 
-  function openSettings(scanMode) {
+  function openSettings() {
     if (settingsHost) return;
     close();
     target = undefined;
@@ -87,9 +147,6 @@
           padding: 6px 11px; cursor: pointer; }
         button:hover { background: #2b4567; }
         button:focus-visible, input:focus-visible { outline: 2px solid #9ac8ff; outline-offset: 2px; }
-        button.primary { color: #081626; background: #9ac8ff; border-color: #9ac8ff; font-weight: 650; }
-        button.primary:hover { background: #bcdbff; }
-        button:disabled { opacity: .5; cursor: default; }
         input[type=number] { width: 82px; box-sizing: border-box; padding: 6px 8px; color: inherit;
           background: #101a2b; border: 1px solid #456080; border-radius: 8px; }
         ul { list-style: none; padding: 0; margin: 7px 0 0; max-height: 160px; overflow: auto; }
@@ -98,20 +155,15 @@
         footer { min-height: 21px; padding: 0 17px 14px; color: #c7dbf8; overflow-wrap: anywhere; }
       </style>
       <dialog aria-labelledby="preview-heading">
-        <header><div><h1 id="preview-heading">Full Image Preview</h1><p id="view-title"></p></div><button id="close" type="button">Close</button></header>
+        <header><div><h1 id="preview-heading">Full Image Preview</h1><p>Settings</p></div><button id="close" type="button">Close</button></header>
         <main>
-          <section id="scan-section" hidden><div class="row"><h2>Current site</h2><p id="current"></p></div>
-            <div class="row actions"><button id="scan" type="button" class="primary">Scan this page</button>
-              <button id="save-site" type="button" hidden>Save site</button></div>
-            <p id="scan-result" role="status"></p>
-          </section>
-          <section class="row settings-only"><label for="delay"><strong>Hover delay</strong></label>
+          <section class="row"><label for="delay"><strong>Hover delay</strong></label>
             <div><input id="delay" type="number" min="0" max="10" step="any" required> seconds</div>
           </section>
-          <section class="settings-only"><div class="row"><h2>Saved sites</h2><p id="site-count"></p></div>
+          <section><div class="row"><h2>Saved sites</h2><p id="site-count"></p></div>
             <ul id="sites"></ul>
           </section>
-          <section class="settings-only"><h2>Backup and restore</h2><div class="row actions">
+          <section><h2>Backup and restore</h2><div class="row actions">
             <button id="backup" type="button">Save backup...</button><button id="restore" type="button">Restore from file...</button>
             <input id="file" type="file" accept=".json,application/json" hidden>
           </div></section>
@@ -121,25 +173,14 @@
     const get = (id) => shadow.getElementById(id);
     const dialog = shadow.querySelector('dialog');
     const status = get('status');
-    const scanResult = get('scan-result');
-    const saveSite = get('save-site');
     const delay = get('delay');
     const file = get('file');
     const list = get('sites');
-    const scan = get('scan');
-    const scanController = new AbortController();
-    get('view-title').textContent = scanMode ? 'Page scan' : 'Settings';
-    get('scan-section').hidden = !scanMode;
-    if (scanMode) {
-      for (const section of shadow.querySelectorAll('.settings-only')) section.hidden = true;
-    }
     delay.value = String(GM_getValue('hoverDelaySeconds', 0.3));
 
     function refreshSites() {
       const sites = [...savedSites()].sort();
       enabled = sites.includes(site);
-      if (enabled) saveSite.hidden = true;
-      get('current').textContent = site + (enabled ? ' (saved)' : '');
       get('site-count').textContent = sites.length ? String(sites.length) : 'No saved sites';
       list.replaceChildren();
       for (const hostname of sites) {
@@ -161,41 +202,6 @@
       }
     }
 
-    async function scanPage() {
-      imageRecords = undefined;
-      saveSite.hidden = true;
-      scan.disabled = true;
-      scanResult.textContent = 'Checking image links...';
-      const matches = [];
-      for (const img of document.images) {
-        if (!isThumbnail(img)) continue;
-        const urls = imageCandidates(img);
-        const page = linkedPage(img);
-        if (urls.length || page) matches.push({ img, urls, page });
-      }
-      const ordered = [...matches.filter(({ urls }) => urls.length), ...matches.filter(({ urls }) => !urls.length)];
-      const sample = ordered.slice(0, 8);
-      const results = await Promise.all(sample.map((item) => verifyThumbnail(item, scanController.signal)));
-      if (scanController.signal.aborted) return;
-      const verified = results.filter(Boolean).length;
-      scan.disabled = false;
-      saveSite.hidden = enabled || !verified;
-      if (verified) {
-        scanResult.textContent = 'Verified larger images for ' + verified + ' of ' + sample.length +
-          ' checked thumbnails. ' + matches.length + ' candidates on this page.';
-      } else {
-        scanResult.textContent = matches.length
-          ? 'No larger image verified in ' + sample.length + ' checked thumbnails (' + matches.length + ' candidates).'
-          : 'No image links found. Load more thumbnails and scan again.';
-      }
-    }
-    scan.addEventListener('click', scanPage);
-    saveSite.addEventListener('click', () => {
-      GM_setValue('savedSites', [...new Set([...savedSites(), site])]);
-      saveSite.hidden = true;
-      refreshSites();
-      status.textContent = 'Site saved. Close Settings and hover a thumbnail.';
-    });
     delay.addEventListener('change', () => {
       if (!delay.reportValidity()) return;
       GM_setValue('hoverDelaySeconds', delay.valueAsNumber);
@@ -224,14 +230,14 @@
     });
     get('close').addEventListener('click', () => dialog.close());
     dialog.addEventListener('close', () => {
-      scanController.abort();
+      refreshSettings = undefined;
       host.remove();
       settingsHost = undefined;
     });
+    refreshSettings = refreshSites;
     refreshSites();
     document.documentElement.append(host);
     dialog.showModal();
-    if (scanMode) scanPage();
   }
 
   function imageUrl(raw, base = document.baseURI) {
