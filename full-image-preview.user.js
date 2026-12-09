@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Full Image Preview
 // @namespace    kaser.full-image-preview
-// @version      0.3.8
+// @version      0.3.9
 // @description  Scan and save sites to preview larger images by hovering over thumbnails.
 // @match        http://*/*
 // @match        https://*/*
@@ -35,7 +35,8 @@
   let toastTimer;
   let scanning = false;
   let enabled = savedSites().includes(site);
-  const verifiedImages = new WeakMap();
+  const mappingStorageKey = 'verifiedImages:' + site;
+  const verifiedImages = new Map(GM_getValue(mappingStorageKey, []));
   GM_registerMenuCommand('Scan this page', () => { void scanPage(); });
   GM_registerMenuCommand('Settings', openSettings);
 
@@ -92,6 +93,7 @@
         return;
       }
       GM_setValue('savedSites', [...new Set([...savedSites(), site])]);
+      GM_setValue(mappingStorageKey, [...verifiedImages]);
       enabled = true;
       refreshSettings?.();
       showScanHint('Saved ' + site + '. Verified larger images: ' + verified + ' of ' + sample.length + ' checked.');
@@ -218,6 +220,8 @@
         button.setAttribute('aria-label', 'Remove ' + hostname);
         button.addEventListener('click', () => {
           GM_setValue('savedSites', savedSites().filter((item) => item !== hostname));
+          GM_setValue('verifiedImages:' + hostname, []);
+          if (hostname === site) verifiedImages.clear();
           refreshSites();
           status.textContent = 'Removed ' + hostname + '.';
         });
@@ -358,6 +362,25 @@
     return url.href;
   }
 
+  function previewKey({ img, urls, page }) {
+    const source = isImageElement(img) ? imageUrl(img.currentSrc || img.getAttribute('src'))?.href : urls[0];
+    return source || page ? JSON.stringify([source || '', page || '']) : '';
+  }
+
+  function savedCandidates(item) {
+    const url = verifiedImages.get(previewKey(item));
+    return url ? [url, ...item.urls.filter((candidate) => candidate !== url)] : item.urls;
+  }
+
+  function rememberCandidate(item, url) {
+    const key = previewKey(item);
+    if (!key || verifiedImages.get(key) === url) return false;
+    verifiedImages.delete(key);
+    verifiedImages.set(key, url);
+    if (verifiedImages.size > 96) verifiedImages.delete(verifiedImages.keys().next().value);
+    return true;
+  }
+
   function pictureControl(element) {
     if (!element) return null;
     const label = (element.textContent.trim() || element.getAttribute('aria-label') || element.value || '').trim();
@@ -388,6 +411,29 @@
     }
     if (!urls.length && !page) return null;
     return { img: element, urls: [...new Set(urls)], page };
+  }
+
+  function structuredImages(doc, base) {
+    const urls = [];
+    for (const script of doc.querySelectorAll('script[type="application/ld+json"]')) {
+      let value;
+      try {
+        value = JSON.parse(script.textContent);
+      } catch {
+        continue;
+      }
+      const items = Array.isArray(value) ? value : value?.['@graph'] || [value];
+      if (!Array.isArray(items)) continue;
+      for (const item of items) {
+        const candidates = [item, item?.mainEntity, item?.primaryImageOfPage];
+        for (const candidate of candidates) {
+          if (![candidate?.['@type']].flat().some((type) => /(?:^|\/)ImageObject$/i.test(type || ''))) continue;
+          const url = imageUrl(candidate.contentUrl || candidate.url, base);
+          if (url) urls.push(url.href);
+        }
+      }
+    }
+    return urls;
   }
 
   async function readLinkedImages(url, img, signal) {
@@ -439,9 +485,9 @@
     const matched = thumb && records.get(assetKey(thumb));
     const images = [...doc.querySelectorAll('img#imageid, img#image, img.image-img, img.image-center, img.pic, img.image.img-fluid, [data-toggle="full"] img, main figure img:only-child')]
       .map((element) => imageUrl(element.getAttribute('data-full') || element.getAttribute('data-src') || element.getAttribute('src'), base)?.href).filter(Boolean);
-    const meta = [...doc.querySelectorAll('meta[property="og:image"], meta[property="og:image:secure_url"], meta[name="og:image"], meta[name="twitter:image"], link[rel="image_src"]')]
+    const meta = [...doc.querySelectorAll('meta[property="og:image"], meta[property="og:image:secure_url"], meta[name="og:image"], meta[name="twitter:image"], link[rel="image_src"], meta[itemprop="contentUrl"], link[itemprop="contentUrl"]')]
       .map((element) => imageUrl(element.content || element.getAttribute('href'), base)).filter(Boolean);
-    const candidateUrls = [...(matched || []), ...images, ...meta.flatMap((image) => {
+    const candidateUrls = [...(matched || []), ...structuredImages(doc, base), ...images, ...meta.flatMap((image) => {
       const larger = largerUrl(image);
       return larger ? [larger] : [image.href];
     })];
@@ -492,12 +538,14 @@
       /\._(?:AC|SX|SY|SL|SS|SR|UL|UX|UY|CR|QL|FM)/i.test(source.pathname));
   }
 
-  async function verifyThumbnail({ img, urls, page }, signal) {
+  async function verifyThumbnail(item, signal) {
+    const { img, page } = item;
+    const urls = savedCandidates(item);
     const source = imageUrl(img.currentSrc || img.getAttribute('src'));
     async function check(candidates) {
       for (const url of candidates.slice(0, 2)) {
         if (url !== source?.href && await probeImage(url, img, source, signal)) {
-          verifiedImages.set(img, { source: source?.href, url });
+          rememberCandidate(item, url);
           return true;
         }
       }
@@ -549,8 +597,6 @@
     responsive.sort((a, b) => b.width - a.width);
     candidates.push(...responsive.map(({ url }) => url.href));
 
-    const verified = verifiedImages.get(img);
-    if (verified && verified.source === primary?.href) candidates.unshift(verified.url);
     return [...new Set(candidates.filter((url) => url && url !== primary?.href))];
   }
 
@@ -579,7 +625,9 @@
     preview = undefined;
   }
 
-  async function show(img, urls, page) {
+  async function show(item) {
+    const { img, page } = item;
+    let urls = savedCandidates(item);
     const host = document.createElement('div');
     host.setAttribute('popover', 'manual');
     host.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;margin:0;padding:0;border:0;background:transparent;overflow:visible;pointer-events:none;z-index:2147483647;';
@@ -656,6 +704,7 @@
       cancelAnimationFrame(preview.frame);
       loading.remove();
       revealImage();
+      if (rememberCandidate(item, urls[index])) GM_setValue(mappingStorageKey, [...verifiedImages]);
     });
     image.addEventListener('error', () => {
       if (preview?.image !== image) return;
@@ -682,7 +731,7 @@
     } catch {
       host.removeAttribute('popover');
     }
-    if (page && preferLinkedPage(source, urls)) {
+    if (page && !verifiedImages.has(previewKey(item)) && preferLinkedPage(source, urls)) {
       urls = [...new Set([...await linkedCandidates(), ...urls])];
     }
     if (preview?.image !== image) return;
@@ -714,7 +763,7 @@
       if (!img.isConnected || !Array.from(document.elementsFromPoint(x, y)).some((element) => img.contains(element))) return;
       const urls = control ? control.urls : imageCandidates(img);
       const page = control ? control.page : linkedPage(img);
-      if (urls.length || page) show(img, urls, page);
+      if (urls.length || page) show({ img, urls, page });
     }, Math.round(GM_getValue('hoverDelaySeconds', 0.3) * 1000));
   }, { passive: true });
 
