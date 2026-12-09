@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Full Image Preview
 // @namespace    kaser.full-image-preview
-// @version      0.3.5
+// @version      0.3.6
 // @description  Scan and save sites to preview larger images by hovering over thumbnails.
 // @match        http://*/*
 // @match        https://*/*
@@ -263,6 +263,7 @@
       .replace(/\._V1_[^/]+\.(?:jpe?g|png|webp|avif|gif)$/i, '._V1_.jpg')
       .replace(/\._(?:AC|SX|SY|SL|SS|SR|UL|UX|UY|CR|QL|FM)[^/]*(\.[a-z0-9]+)$/i, '$1')
       .replace(/(\.(?:jpe?g|png|webp|avif))_\d+x\d+[\w.]*/i, '$1')
+      .replace(/\/th\/(?=[^?#]+\.(?:jpe?g|png|webp|avif|gif)$)/i, '/i/')
       .replace(/\/th_([^/]+\.(?:jpe?g|png|webp|avif|gif))$/i, '/$1');
     if (url.searchParams.has('format') && /^(?:small|medium|large|thumb|\d+x\d+)$/i.test(url.searchParams.get('name'))) {
       url.searchParams.set('name', 'orig');
@@ -324,7 +325,7 @@
 
   const pictureControlSelector = 'a[href], button, [role="button"], input[type="button"]';
   function isImageViewer(url) {
-    return !!url && /^\/(?:show|view)\/[^?#]+\.(?:jpe?g|png|webp|avif|gif)$/i.test(url.pathname);
+    return !!url && /^\/(?:show\/|view\/|[a-z0-9]{12}\/)[^?#]+\.(?:jpe?g|png|webp|avif|gif)(?:\.html)?$/i.test(url.pathname);
   }
 
   function pictureControl(element) {
@@ -394,7 +395,7 @@
     const records = readImageRecords(doc, url);
     const matched = thumb && records.get(assetKey(thumb));
     const images = isImageViewer(imageUrl(url)) || !(img instanceof HTMLImageElement)
-      ? [...doc.querySelectorAll('img#imageid, img#image, img.image-img, img.image-center, img.pic, main figure img:only-child')]
+      ? [...doc.querySelectorAll('img#imageid, img#image, img.image-img, img.image-center, img.pic, img.image.img-fluid, [data-toggle="full"] img, main figure img:only-child')]
           .map((element) => imageUrl(element.getAttribute('src'), url)?.href).filter(Boolean)
       : [];
     const meta = [...doc.querySelectorAll('meta[property="og:image"], meta[property="og:image:secure_url"], link[rel="image_src"]')]
@@ -418,6 +419,7 @@
     if (signal.aborted) return Promise.resolve(false);
     return new Promise((resolve) => {
       const image = new Image();
+      let retried = false;
       function finish(valid) {
         clearTimeout(timer);
         signal.removeEventListener('abort', stop);
@@ -427,10 +429,19 @@
         resolve(valid);
       }
       const stop = () => finish(false);
-      const timer = setTimeout(stop, 3000);
+      const timer = setTimeout(stop, 6000);
       signal.addEventListener('abort', stop, { once: true });
       image.onload = () => finish(isLargerImage(thumbnail, source, image, url));
-      image.onerror = stop;
+      image.onerror = () => {
+        if (retried || imageUrl(url)?.origin === location.origin) {
+          stop();
+          return;
+        }
+        retried = true;
+        image.referrerPolicy = 'no-referrer';
+        image.removeAttribute('src');
+        image.src = url;
+      };
       image.src = url;
     });
   }
@@ -520,6 +531,7 @@
 
   function close() {
     clearTimeout(timer);
+    clearTimeout(preview?.loadTimer);
     if (preview?.frame) cancelAnimationFrame(preview.frame);
     preview?.controller.abort();
     preview?.host.remove();
@@ -543,6 +555,17 @@
     const controller = new AbortController();
     preview = { host, image, scale: 1, controller };
     let checkedPage = false;
+    let retried = false;
+    function loadCurrent(withoutReferrer = false) {
+      retried = withoutReferrer;
+      image.referrerPolicy = withoutReferrer ? 'no-referrer' : '';
+      image.src = urls[index];
+      preview.loadTimer = setTimeout(tryNext, 9000);
+    }
+    function showFailure() {
+      close();
+      showScanHint('Could not load a larger image.');
+    }
     async function linkedCandidates() {
       if (!page || checkedPage) return [];
       checkedPage = true;
@@ -555,6 +578,8 @@
     }
     async function tryNext() {
       if (preview?.image !== image) return;
+      clearTimeout(preview.loadTimer);
+      image.removeAttribute('src');
       image.style.display = 'none';
       index += 1;
       if (index >= urls.length) {
@@ -562,8 +587,8 @@
         if (preview?.image !== image) return;
         urls.push(...linked.filter((url) => !urls.includes(url)));
       }
-      if (index < urls.length) image.src = urls[index];
-      else close();
+      if (index < urls.length) loadCurrent();
+      else showFailure();
     }
     function hasLargerImage() {
       return isLargerImage(img, source, image, urls[index]);
@@ -579,6 +604,7 @@
     }
     image.addEventListener('load', () => {
       if (preview?.image !== image) return;
+      clearTimeout(preview.loadTimer);
       if (!hasLargerImage()) {
         tryNext();
         return;
@@ -587,7 +613,16 @@
       loading.remove();
       revealImage();
     });
-    image.addEventListener('error', tryNext);
+    image.addEventListener('error', () => {
+      if (preview?.image !== image) return;
+      if (!retried && imageUrl(urls[index])?.origin !== location.origin) {
+        clearTimeout(preview.loadTimer);
+        image.removeAttribute('src');
+        loadCurrent(true);
+      } else {
+        tryNext();
+      }
+    });
     image.addEventListener('wheel', (event) => {
       if (preview?.image !== image || !image.naturalWidth) return;
       event.preventDefault();
@@ -598,16 +633,20 @@
 
     shadow.append(image, loading);
     document.body.append(host);
-    if (typeof host.showPopover === 'function') host.showPopover();
+    try {
+      host.showPopover();
+    } catch {
+      host.removeAttribute('popover');
+    }
     if (page && preferLinkedPage(source, urls)) {
       urls = [...new Set([...await linkedCandidates(), ...urls])];
     }
     if (preview?.image !== image) return;
     if (!urls.length) {
-      close();
+      showFailure();
       return;
     }
-    image.src = urls[index];
+    loadCurrent();
     preview.frame = requestAnimationFrame(showWhileLoading);
   }
 
