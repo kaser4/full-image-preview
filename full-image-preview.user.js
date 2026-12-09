@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Full Image Preview
 // @namespace    kaser.full-image-preview
-// @version      0.3.7
+// @version      0.3.8
 // @description  Scan and save sites to preview larger images by hovering over thumbnails.
 // @match        http://*/*
 // @match        https://*/*
@@ -285,6 +285,7 @@
       .replace(/\._(?:AC|SX|SY|SL|SS|SR|UL|UX|UY|CR|QL|FM)[^/]*(\.[a-z0-9]+)$/i, '$1')
       .replace(/(\.(?:jpe?g|png|webp|avif))_\d+x\d+[\w.]*/i, '$1')
       .replace(/\/th\/(?=[^?#]+\.(?:jpe?g|png|webp|avif|gif)$)/i, '/i/')
+      .replace(/(?:\.md|\.th|_t)(?=\.(?:jpe?g|png|webp|avif|gif)$)/i, '')
       .replace(/\/th_([^/]+\.(?:jpe?g|png|webp|avif|gif))$/i, '/$1');
     if (url.searchParams.has('format') && /^(?:small|medium|large|thumb|\d+x\d+)$/i.test(url.searchParams.get('name'))) {
       url.searchParams.set('name', 'orig');
@@ -340,17 +341,21 @@
   }
 
   function linkedPage(img) {
-    const url = imageUrl(img.closest('a[href]')?.href);
-    if (isImageViewer(url)) return url.href;
-    if (!url || url.origin !== location.origin || url.pathname === location.pathname ||
-        /\.(?:jpe?g|png|webp|avif|gif|bmp|svg|pdf|zip)$/i.test(url.pathname)) return '';
-    url.hash = '';
-    return url.href;
+    const parent = img.closest('a[href], [data-href], [data-url]');
+    return viewerAddress(imageUrl(parent?.getAttribute('href') || parent?.getAttribute('data-href') ||
+      parent?.getAttribute('data-url')));
   }
 
-  const pictureControlSelector = 'a[href], button, [role="button"], input[type="button"]';
+  const pictureControlSelector = 'a[href], button, [role="button"], input[type="button"], [data-image], [data-full], [data-photo], [onclick]';
   function isImageViewer(url) {
     return !!url && /^\/(?:show\/|view\/|[a-z0-9]{12}\/)[^?#]+\.(?:jpe?g|png|webp|avif|gif)(?:\.html)?$/i.test(url.pathname);
+  }
+
+  function viewerAddress(url) {
+    if (!url || (url.origin === location.origin && url.pathname === location.pathname && url.search === location.search) ||
+        (!isImageViewer(url) && /\.(?:jpe?g|png|webp|avif|gif|bmp|svg|pdf|zip|exe|mp4|webm)$/i.test(url.pathname))) return '';
+    url.hash = '';
+    return url.href;
   }
 
   function pictureControl(element) {
@@ -361,7 +366,7 @@
     let page = '';
     const addresses = ['data-full', 'data-image', 'data-src', 'data-photo', 'href', 'data-href', 'data-url']
       .map((name) => element.getAttribute(name));
-    const inlineUrl = element.getAttribute('onclick')?.match(/['"](https?:\/\/[^'"\s]+)['"]/i)?.[1];
+    const inlineUrl = element.getAttribute('onclick')?.match(/['"]((?:https?:\/\/|\/)[^'"\s]+)['"]/i)?.[1];
     if (inlineUrl) addresses.push(inlineUrl);
     for (const address of addresses) {
       const url = imageUrl(address);
@@ -370,10 +375,15 @@
         page ||= url.href;
       } else if (/\.(?:jpe?g|png|webp|avif|gif|bmp)$/i.test(url.pathname)) {
         urls.push(largerUrl(url) || url.href, url.href);
-      } else if (!page && url.origin === location.origin &&
-          (url.pathname !== location.pathname || url.search !== location.search)) {
-        url.hash = '';
-        page = url.href;
+      } else page ||= viewerAddress(url);
+    }
+    const fragment = element.getAttribute('data-target') || element.getAttribute('data-bs-target') ||
+      element.getAttribute('href');
+    if (/^#[\w-]+$/.test(fragment || '')) {
+      const panel = document.getElementById(fragment.slice(1));
+      for (const image of panel?.querySelectorAll('img') || []) {
+        const file = imageUrl(image.getAttribute('data-full') || image.getAttribute('data-src') || image.getAttribute('src'));
+        if (file) urls.push(largerUrl(file) || file.href);
       }
     }
     if (!urls.length && !page) return null;
@@ -381,50 +391,56 @@
   }
 
   async function readLinkedImages(url, img, signal) {
-    let doc = linkedPages.get(url);
-    if (!doc) {
+    let loaded = linkedPages.get(url);
+    if (!loaded) {
       const target = imageUrl(url);
-      let html;
+      if (!target || signal.aborted) return [];
+      let response;
       if (target.origin === location.origin) {
-        const response = await fetch(url, { credentials: 'omit', redirect: 'error', signal });
-        if (!response.ok || !response.headers.get('content-type')?.includes('text/html')) return [];
-        html = await response.text();
+        const result = await fetch(url, { credentials: 'omit', signal });
+        if (!result.ok) return [];
+        const type = result.headers.get('content-type') || '';
+        response = { address: result.url || url, type, html: /text\/html/i.test(type) ? await result.text() : '' };
       } else {
-        if (!isImageViewer(target) || typeof GM_xmlhttpRequest !== 'function' || signal.aborted) return [];
-        html = await new Promise((resolve) => {
+        if (typeof GM_xmlhttpRequest !== 'function') return [];
+        response = await new Promise((resolve) => {
           let request;
-          const complete = (body) => {
+          const complete = (value) => {
             signal.removeEventListener('abort', abort);
-            resolve(body);
+            resolve(value);
           };
           const abort = () => {
             request?.abort?.();
-            complete('');
+            complete(null);
           };
           signal.addEventListener('abort', abort, { once: true });
           request = GM_xmlhttpRequest({
             method: 'GET', url, anonymous: true, timeout: 4000,
-            onload: (response) => complete(response.status === 200 &&
-              imageUrl(response.finalUrl || url)?.origin === target.origin &&
-              /content-type:\s*text\/html/i.test(response.responseHeaders || '') ? response.responseText : ''),
-            onerror: () => complete(''), onabort: () => complete(''), ontimeout: () => complete(''),
+            onload: (result) => complete(result.status === 200 ? {
+              address: result.finalUrl || url,
+              type: result.responseHeaders?.match(/^content-type:\s*([^\r\n]+)/im)?.[1] || '',
+              html: result.responseText,
+            } : null),
+            onerror: () => complete(null), onabort: () => complete(null), ontimeout: () => complete(null),
           });
         });
       }
-      if (!html) return [];
-      doc = new DOMParser().parseFromString(html, 'text/html');
+      const base = imageUrl(response?.address)?.href;
+      if (!base) return [];
+      if (/^image\/(?:jpeg|png|webp|avif|gif|bmp)\b/i.test(response.type)) return [base];
+      if (!/text\/html/i.test(response.type) || !response.html) return [];
+      loaded = { doc: new DOMParser().parseFromString(response.html, 'text/html'), base };
       if (linkedPages.size >= 12) linkedPages.delete(linkedPages.keys().next().value);
-      linkedPages.set(url, doc);
+      linkedPages.set(url, loaded);
     }
+    const { doc, base } = loaded;
     const thumb = isImageElement(img) ? imageUrl(img.currentSrc || img.getAttribute('src')) : null;
-    const records = readImageRecords(doc, url);
+    const records = readImageRecords(doc, base);
     const matched = thumb && records.get(assetKey(thumb));
-    const images = isImageViewer(imageUrl(url)) || !isImageElement(img)
-      ? [...doc.querySelectorAll('img#imageid, img#image, img.image-img, img.image-center, img.pic, img.image.img-fluid, [data-toggle="full"] img, main figure img:only-child')]
-          .map((element) => imageUrl(element.getAttribute('src'), url)?.href).filter(Boolean)
-      : [];
-    const meta = [...doc.querySelectorAll('meta[property="og:image"], meta[property="og:image:secure_url"], link[rel="image_src"]')]
-      .map((element) => imageUrl(element.content || element.getAttribute('href'), url)).filter(Boolean);
+    const images = [...doc.querySelectorAll('img#imageid, img#image, img.image-img, img.image-center, img.pic, img.image.img-fluid, [data-toggle="full"] img, main figure img:only-child')]
+      .map((element) => imageUrl(element.getAttribute('data-full') || element.getAttribute('data-src') || element.getAttribute('src'), base)?.href).filter(Boolean);
+    const meta = [...doc.querySelectorAll('meta[property="og:image"], meta[property="og:image:secure_url"], meta[name="og:image"], meta[name="twitter:image"], link[rel="image_src"]')]
+      .map((element) => imageUrl(element.content || element.getAttribute('href'), base)).filter(Boolean);
     const candidateUrls = [...(matched || []), ...images, ...meta.flatMap((image) => {
       const larger = largerUrl(image);
       return larger ? [larger] : [image.href];
