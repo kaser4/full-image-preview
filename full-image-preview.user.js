@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Full Image Preview
 // @namespace    kaser.full-image-preview
-// @version      0.2.4
+// @version      0.3.0
 // @description  Scan and save sites to preview larger images by hovering over thumbnails.
 // @match        http://*/*
 // @match        https://*/*
@@ -22,16 +22,21 @@
   let x = 0;
   let y = 0;
   const site = location.hostname;
-  const imdb = /(^|\.)imdb\.com$/i.test(site);
   const savedSites = () => GM_getValue('savedSites', []);
+  let imageRecords;
+  let recordsPage;
+  const linkedPages = new Map();
 
   GM_registerMenuCommand('Scan this page', () => {
-    const count = [...document.images].filter((img) => isThumbnail(img) && imageCandidates(img).length).length;
-    if (!count) {
+    imageRecords = undefined;
+    const thumbnails = [...document.images].filter(isThumbnail);
+    const direct = thumbnails.filter((img) => imageCandidates(img).length);
+    const linked = thumbnails.filter((img) => !direct.includes(img) && linkedPage(img));
+    if (!direct.length && !linked.length) {
       window.alert('No larger-image candidates found on this page. Try scrolling to load more thumbnails and scan again.');
       return;
     }
-    if (!window.confirm(`Found ${count} possible larger-image links on ${site}. Image sizes are checked when you hover. Save this site and reload the page?`)) return;
+    if (!window.confirm(`Found ${direct.length} image candidates and ${linked.length} thumbnails with linked pages on ${site}. Images are verified on hover. Save this site and reload the page?`)) return;
     GM_setValue('savedSites', [...new Set([...savedSites(), site])]);
     location.reload();
   });
@@ -41,6 +46,42 @@
       GM_setValue('savedSites', savedSites().filter((host) => host !== site));
       location.reload();
     });
+  }
+
+  GM_registerMenuCommand('Backup saved sites', () => {
+    const file = new Blob([JSON.stringify({ version: 1, sites: savedSites() }, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(file);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'full-image-preview-sites.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+
+  GM_registerMenuCommand('Restore saved sites', () => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = '.json,application/json';
+    input.addEventListener('change', async () => {
+      try {
+        const backup = JSON.parse(await input.files[0].text());
+        if (backup.version !== 1 || !Array.isArray(backup.sites) || !backup.sites.every(validHostname)) {
+          throw new Error('Invalid site backup');
+        }
+        const sites = [...new Set([...savedSites(), ...backup.sites])];
+        if (!window.confirm(`Restore ${backup.sites.length} saved sites into this browser? The current list will be merged.`)) return;
+        GM_setValue('savedSites', sites);
+        location.reload();
+      } catch {
+        window.alert('Could not restore this Full Image Preview backup.');
+      }
+    }, { once: true });
+    input.click();
+  });
+
+  function validHostname(value) {
+    if (typeof value !== 'string' || !value) return false;
+    return imageUrl(`https://${value}/`)?.hostname === value;
   }
 
   GM_registerMenuCommand('Hover delay', () => {
@@ -61,38 +102,25 @@
     GM_setValue('hoverDelaySeconds', seconds);
   });
 
-  function imageUrl(raw) {
+  function imageUrl(raw, base = document.baseURI) {
     if (!raw) return null;
     try {
-      const url = new URL(raw, document.baseURI);
+      const url = new URL(raw, base);
       return /^https?:$/.test(url.protocol) && !url.username && !url.password ? url : null;
     } catch {
       return null;
     }
   }
 
-  function isImdbImage(url) {
-    return url?.protocol === 'https:' &&
-      /(^|\.)(media-amazon\.com|media-imdb\.com|ssl-images-amazon\.com|images-amazon\.com)$/i.test(url.hostname) &&
-      /^\/images\/[MI]\//.test(url.pathname) &&
-      !/nopicture|no-poster|placeholder|sprite/i.test(url.pathname);
-  }
-
   function largerUrl(source) {
     const url = new URL(source.href);
-    if (/(^|\.)(media-amazon\.com|media-imdb\.com|ssl-images-amazon\.com|images-amazon\.com)$/i.test(url.hostname)) {
-      if (/^\/images\/M\//.test(url.pathname) || (imdb && isImdbImage(url))) {
-        url.pathname = url.pathname.replace(/\._[^/]+\.(?:jpe?g|png|webp|avif|gif)$/i, '._V1_.jpg');
-      } else if (/^\/images\/I\//.test(url.pathname)) {
-        url.pathname = url.pathname.replace(/\._(?:AC|SX|SY|SL|SS|SR|UL|UX|UY|CR|QL|FM)[^/]*(\.[a-z0-9]+)$/i, '$1');
-      }
-      if (url.pathname !== source.pathname) url.search = '';
-    } else if (url.hostname === 'pbs.twimg.com' && url.pathname.startsWith('/media/')) {
-      url.pathname = url.pathname.replace(/:(?:small|medium|large|thumb|orig|\d+x\d+)$/i, '');
+    url.pathname = url.pathname
+      .replace(/\._V1_[^/]+\.(?:jpe?g|png|webp|avif|gif)$/i, '._V1_.jpg')
+      .replace(/\._(?:AC|SX|SY|SL|SS|SR|UL|UX|UY|CR|QL|FM)[^/]*(\.[a-z0-9]+)$/i, '$1')
+      .replace(/(\.(?:jpe?g|png|webp|avif))_\d+x\d+[\w.]*/i, '$1')
+      .replace(/\/th_([^/]+\.(?:jpe?g|png|webp|avif|gif))$/i, '/$1');
+    if (url.searchParams.has('format') && /^(?:small|medium|large|thumb|\d+x\d+)$/i.test(url.searchParams.get('name'))) {
       url.searchParams.set('name', 'orig');
-    } else {
-      url.pathname = url.pathname.replace(/(\.(?:jpe?g|png|webp|avif))_\d+x\d+[\w.]*/i, '$1');
-      url.pathname = url.pathname.replace(/\/th_([^/]+\.(?:jpe?g|png|webp|avif|gif))$/i, '/$1');
     }
     return url.href !== source.href ? url.href : '';
   }
@@ -115,8 +143,59 @@
     }
   }
 
+  function assetKey(url) {
+    const normalized = imageUrl(largerUrl(url)) || url;
+    return normalized.hostname + normalized.pathname;
+  }
+
+  function readImageRecords(doc, base) {
+    const records = new Map();
+    for (const script of doc.querySelectorAll('script:not([src])')) {
+      const text = script.textContent;
+      if (!text || !/['"](?:thumb|thumbnail|thumbnailUrl)['"]\s*:/i.test(text)) continue;
+      for (const [record] of text.matchAll(/\{[^{}]{1,6000}\}/g)) {
+        const fields = new Map();
+        for (const [, key, quote, value] of record.matchAll(/['"](thumb|thumbnail|thumbnailUrl|hiRes|large|full|original|contentUrl)['"]\s*:\s*(['"])(.*?)\2/gi)) {
+          const url = imageUrl(value.replace(/\\\//g, '/'), base);
+          if (url) fields.set(key.toLowerCase(), url);
+        }
+        const thumb = fields.get('thumb') || fields.get('thumbnail') || fields.get('thumbnailurl');
+        if (!thumb) continue;
+        const links = ['hires', 'full', 'original', 'contenturl', 'large'].map((key) => fields.get(key)?.href).filter(Boolean);
+        if (links.length) records.set(assetKey(thumb), links);
+      }
+    }
+    return records;
+  }
+
+  function linkedPage(img) {
+    const url = imageUrl(img.closest('a[href]')?.href);
+    if (!url || url.origin !== location.origin || url.pathname === location.pathname ||
+        /\.(?:jpe?g|png|webp|avif|gif|bmp|svg|pdf|zip)$/i.test(url.pathname)) return '';
+    url.hash = '';
+    return url.href;
+  }
+
+  async function readLinkedImages(url, img, signal) {
+    let doc = linkedPages.get(url);
+    if (!doc) {
+      const response = await fetch(url, { credentials: 'omit', redirect: 'error', signal });
+      if (!response.ok || !response.headers.get('content-type')?.includes('text/html')) return [];
+      doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+      if (linkedPages.size >= 12) linkedPages.delete(linkedPages.keys().next().value);
+      linkedPages.set(url, doc);
+    }
+    const thumb = imageUrl(img.currentSrc || img.getAttribute('src'));
+    const matched = thumb && readImageRecords(doc, url).get(assetKey(thumb));
+    if (matched?.length) return matched;
+    return [...doc.querySelectorAll('meta[property="og:image"], meta[property="og:image:secure_url"], link[rel="image_src"]')]
+      .map((element) => imageUrl(element.content || element.getAttribute('href'), url)?.href)
+      .filter(Boolean);
+  }
+
   function imageCandidates(img) {
-    const sources = [img.currentSrc, img.getAttribute('src'), img.getAttribute('data-src')].map(imageUrl).filter(Boolean);
+    const sources = [img.currentSrc, img.getAttribute('src'), img.getAttribute('data-src')]
+      .map((raw) => imageUrl(raw)).filter(Boolean);
     const primary = sources[0];
     if (primary && /nopicture|no-poster|placeholder|sprite/i.test(primary.pathname)) return [];
 
@@ -126,7 +205,12 @@
     const link = imageUrl(img.closest('a[href]')?.href);
     if (link && /\.(?:jpe?g|png|webp|avif|gif|bmp)$/i.test(link.pathname)) explicit.unshift(link);
 
-    const candidates = [...explicit.filter(Boolean).map((url) => url.href), ...sources.map(largerUrl),
+    if (!imageRecords || recordsPage !== location.href) {
+      imageRecords = readImageRecords(document, document.baseURI);
+      recordsPage = location.href;
+    }
+    const candidates = [...explicit.filter(Boolean).map((url) => url.href),
+      ...sources.flatMap((url) => imageRecords.get(assetKey(url)) || []), ...sources.map(largerUrl),
       ...sizedImageUrls(img).map((url) => url.href)];
     const renderedWidth = img.width;
     const srcsets = [img.getAttribute('srcset'), img.getAttribute('data-srcset')];
@@ -142,9 +226,7 @@
     candidates.push(...responsive.map(({ url }) => url.href));
 
     const larger = [...new Set(candidates.filter((url) => url && url !== primary?.href))];
-    if (larger.length) return larger;
-    if (imdb && isImdbImage(primary)) return [primary.href];
-    return [];
+    return larger;
   }
 
   function position() {
@@ -166,11 +248,12 @@
   function close() {
     clearTimeout(timer);
     if (preview?.frame) cancelAnimationFrame(preview.frame);
+    preview?.controller.abort();
     preview?.host.remove();
     preview = undefined;
   }
 
-  function show(img, urls) {
+  async function show(img, urls, page) {
     const host = document.createElement('div');
     host.setAttribute('popover', 'manual');
     host.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;margin:0;padding:0;border:0;background:transparent;overflow:visible;pointer-events:none;z-index:2147483647;';
@@ -185,20 +268,36 @@
     let index = 0;
     const thumbnailWidth = img.naturalWidth || img.width;
     const thumbnailHeight = img.naturalHeight || img.height;
-    const displayedSource = imageUrl(img.currentSrc || img.getAttribute('src'))?.href;
-    preview = { host, image, scale: 1 };
-    function tryNext() {
+    const source = imageUrl(img.currentSrc || img.getAttribute('src'));
+    const controller = new AbortController();
+    preview = { host, image, scale: 1, controller };
+    let checkedPage = false;
+    async function linkedCandidates() {
+      if (!page || checkedPage) return [];
+      checkedPage = true;
+      try {
+        const linked = await readLinkedImages(page, img, AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]));
+        return linked.filter((url) => url !== source?.href);
+      } catch {
+        return [];
+      }
+    }
+    async function tryNext() {
       if (preview?.image !== image) return;
       image.style.display = 'none';
       index += 1;
+      if (index >= urls.length) {
+        const linked = await linkedCandidates();
+        if (preview?.image !== image) return;
+        urls.push(...linked.filter((url) => !urls.includes(url)));
+      }
       if (index < urls.length) image.src = urls[index];
       else close();
     }
     function hasLargerImage() {
       const candidate = imageUrl(urls[index]);
-      const imdbOriginal = imdb && isImdbImage(candidate) &&
-        (candidate.href === displayedSource || /\._V1_\.jpg$/i.test(candidate.pathname));
-      return image.naturalWidth > 0 && (imdbOriginal ||
+      const canonical = source && candidate?.href === largerUrl(source) && /\._V1_\.jpg$/i.test(candidate.pathname);
+      return image.naturalWidth > 0 && (canonical ||
         image.naturalWidth * image.naturalHeight > thumbnailWidth * thumbnailHeight);
     }
     function revealImage() {
@@ -232,11 +331,20 @@
     shadow.append(image, loading);
     document.body.append(host);
     if (typeof host.showPopover === 'function') host.showPopover();
+    if (page && (!urls.length || (source && urls[0] === largerUrl(source) &&
+        /\._(?:AC|SX|SY|SL|SS|SR|UL|UX|UY|CR|QL|FM)/i.test(source.pathname)))) {
+      urls = [...new Set([...await linkedCandidates(), ...urls])];
+    }
+    if (preview?.image !== image) return;
+    if (!urls.length) {
+      close();
+      return;
+    }
     image.src = urls[index];
     preview.frame = requestAnimationFrame(showWhileLoading);
   }
 
-  if (!imdb && !savedSites().includes(site)) return;
+  if (!savedSites().includes(site)) return;
 
   document.addEventListener('pointermove', (event) => {
     if (event.pointerType !== 'mouse') return;
@@ -255,7 +363,8 @@
     timer = setTimeout(() => {
       if (!img.isConnected || !document.elementsFromPoint(x, y).includes(img)) return;
       const urls = imageCandidates(img);
-      if (urls.length) show(img, urls);
+      const page = linkedPage(img);
+      if (urls.length || page) show(img, urls, page);
     }, Math.round(GM_getValue('hoverDelaySeconds', 0.3) * 1000));
   }, { passive: true });
 
