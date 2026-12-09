@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Full Image Preview
 // @namespace    kaser.full-image-preview
-// @version      0.3.0
+// @version      0.3.1
 // @description  Scan and save sites to preview larger images by hovering over thumbnails.
 // @match        http://*/*
 // @match        https://*/*
@@ -27,80 +27,185 @@
   let recordsPage;
   const linkedPages = new Map();
 
-  GM_registerMenuCommand('Scan this page', () => {
-    imageRecords = undefined;
-    const thumbnails = [...document.images].filter(isThumbnail);
-    const direct = thumbnails.filter((img) => imageCandidates(img).length);
-    const linked = thumbnails.filter((img) => !direct.includes(img) && linkedPage(img));
-    if (!direct.length && !linked.length) {
-      window.alert('No larger-image candidates found on this page. Try scrolling to load more thumbnails and scan again.');
-      return;
-    }
-    if (!window.confirm(`Found ${direct.length} image candidates and ${linked.length} thumbnails with linked pages on ${site}. Images are verified on hover. Save this site and reload the page?`)) return;
-    GM_setValue('savedSites', [...new Set([...savedSites(), site])]);
-    location.reload();
-  });
+  let settingsHost;
+  let enabled = savedSites().includes(site);
+  GM_registerMenuCommand('Settings', openSettings);
 
-  if (savedSites().includes(site)) {
-    GM_registerMenuCommand('Remove this saved site', () => {
-      GM_setValue('savedSites', savedSites().filter((host) => host !== site));
-      location.reload();
-    });
+  function validHostname(value) {
+    return typeof value === 'string' && !!value && imageUrl('https://' + value + '/')?.hostname === value;
   }
 
-  GM_registerMenuCommand('Backup saved sites', () => {
-    const file = new Blob([JSON.stringify({ version: 1, sites: savedSites() }, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(file);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'full-image-preview-sites.json';
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  });
+  async function saveBackup(status) {
+    if (typeof window.showSaveFilePicker !== 'function') {
+      status.textContent = 'Save As is unavailable here. Open Settings on an HTTPS page in a browser that supports the file picker.';
+      return;
+    }
+    try {
+      const handle = await window.showSaveFilePicker({
+        suggestedName: 'full-image-preview-sites.json',
+        types: [{ description: 'JSON backup', accept: { 'application/json': ['.json'] } }],
+      });
+      const file = await handle.createWritable();
+      await file.write(JSON.stringify({ version: 1, sites: savedSites() }, null, 2));
+      await file.close();
+      status.textContent = 'Backup saved.';
+    } catch (error) {
+      if (error.name !== 'AbortError') status.textContent = 'Could not save the backup in the selected location.';
+    }
+  }
 
-  GM_registerMenuCommand('Restore saved sites', () => {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = '.json,application/json';
-    input.addEventListener('change', async () => {
+  function openSettings() {
+    if (settingsHost) return;
+    close();
+    target = undefined;
+    const host = document.createElement('div');
+    settingsHost = host;
+    const shadow = host.attachShadow({ mode: 'closed' });
+    shadow.innerHTML = `
+      <style>
+        :host { all: initial; }
+        dialog { box-sizing: border-box; width: min(620px, calc(100vw - 28px)); max-height: calc(100dvh - 32px);
+          margin: auto; padding: 0; overflow: auto; border: 1px solid #33435e; border-radius: 20px;
+          color: #edf3ff; background: #101a2b; color-scheme: dark; box-shadow: 0 24px 88px #050b19b8;
+          font: 14px/1.5 system-ui, sans-serif; }
+        dialog::backdrop { background: #070e20a8; }
+        header { display: flex; justify-content: space-between; align-items: start; gap: 16px; padding: 22px 24px;
+          background: linear-gradient(115deg, #20375b, #16243c 72%); border-bottom: 1px solid #33435e; }
+        h1, h2, p { margin: 0; }
+        h1 { font-size: 23px; letter-spacing: -.4px; }
+        h2 { font-size: 15px; }
+        header p, section p { color: #b8c9e6; overflow-wrap: anywhere; }
+        main { display: grid; gap: 12px; padding: 16px; }
+        section { border: 1px solid #2b3d59; border-radius: 13px; padding: 14px; background: #152238; }
+        .row { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: space-between; }
+        .actions { justify-content: flex-start; margin-top: 9px; }
+        button, input { font: inherit; }
+        button { border: 1px solid #456080; border-radius: 8px; background: #223752; color: inherit;
+          padding: 6px 11px; cursor: pointer; }
+        button:hover { background: #2b4567; }
+        button:focus-visible, input:focus-visible { outline: 2px solid #9ac8ff; outline-offset: 2px; }
+        button.primary { color: #081626; background: #9ac8ff; border-color: #9ac8ff; font-weight: 650; }
+        button.primary:hover { background: #bcdbff; }
+        button:disabled { opacity: .5; cursor: default; }
+        input[type=number] { width: 82px; box-sizing: border-box; padding: 6px 8px; color: inherit;
+          background: #101a2b; border: 1px solid #456080; border-radius: 8px; }
+        ul { list-style: none; padding: 0; margin: 7px 0 0; max-height: 160px; overflow: auto; }
+        li { padding: 7px 0; border-top: 1px solid #2b3d59; overflow-wrap: anywhere; }
+        li span { min-width: 0; }
+        footer { min-height: 21px; padding: 0 17px 14px; color: #c7dbf8; overflow-wrap: anywhere; }
+      </style>
+      <dialog aria-labelledby="preview-heading">
+        <header><div><h1 id="preview-heading">Full Image Preview</h1><p>Settings</p></div><button id="close" type="button">Close</button></header>
+        <main>
+          <section><div class="row"><h2>Current site</h2><p id="current"></p></div>
+            <div class="row actions"><button id="scan" type="button" class="primary">Scan this page</button>
+              <button id="save-site" type="button" hidden>Save site</button></div>
+            <p id="scan-result" role="status"></p>
+          </section>
+          <section class="row"><label for="delay"><strong>Hover delay</strong></label>
+            <div><input id="delay" type="number" min="0" max="10" step="any" required> seconds</div>
+          </section>
+          <section><div class="row"><h2>Saved sites</h2><p id="site-count"></p></div>
+            <ul id="sites"></ul>
+          </section>
+          <section><h2>Backup and restore</h2><div class="row actions">
+            <button id="backup" type="button">Save backup...</button><button id="restore" type="button">Restore from file...</button>
+            <input id="file" type="file" accept=".json,application/json" hidden>
+          </div></section>
+        </main>
+        <footer id="status" role="status"></footer>
+      </dialog>`;
+    const get = (id) => shadow.getElementById(id);
+    const dialog = shadow.querySelector('dialog');
+    const status = get('status');
+    const scanResult = get('scan-result');
+    const saveSite = get('save-site');
+    const delay = get('delay');
+    const file = get('file');
+    const list = get('sites');
+    delay.value = String(GM_getValue('hoverDelaySeconds', 0.3));
+
+    function refreshSites() {
+      const sites = [...savedSites()].sort();
+      enabled = sites.includes(site);
+      if (enabled) saveSite.hidden = true;
+      get('current').textContent = site + (enabled ? ' (saved)' : '');
+      get('site-count').textContent = sites.length ? String(sites.length) : 'No saved sites';
+      list.replaceChildren();
+      for (const hostname of sites) {
+        const row = document.createElement('li');
+        row.className = 'row';
+        const label = document.createElement('span');
+        label.textContent = hostname;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = 'Remove';
+        button.setAttribute('aria-label', 'Remove ' + hostname);
+        button.addEventListener('click', () => {
+          GM_setValue('savedSites', savedSites().filter((item) => item !== hostname));
+          refreshSites();
+          status.textContent = 'Removed ' + hostname + '.';
+        });
+        row.append(label, button);
+        list.append(row);
+      }
+    }
+
+    get('scan').addEventListener('click', () => {
+      imageRecords = undefined;
+      let direct = 0;
+      let linked = 0;
+      for (const img of document.images) {
+        if (!isThumbnail(img)) continue;
+        if (imageCandidates(img).length) direct += 1;
+        else if (linkedPage(img)) linked += 1;
+      }
+      saveSite.hidden = enabled || !direct && !linked;
+      scanResult.textContent = direct || linked
+        ? direct + ' image candidates and ' + linked + ' linked thumbnails. Images are verified on hover.'
+        : 'No larger-image candidates found. Scroll to load more thumbnails and scan again.';
+    });
+    saveSite.addEventListener('click', () => {
+      GM_setValue('savedSites', [...new Set([...savedSites(), site])]);
+      saveSite.hidden = true;
+      refreshSites();
+      status.textContent = 'Site saved. Close Settings and hover a thumbnail.';
+    });
+    delay.addEventListener('change', () => {
+      if (!delay.reportValidity()) return;
+      GM_setValue('hoverDelaySeconds', delay.valueAsNumber);
+      status.textContent = 'Hover delay saved.';
+    });
+    get('backup').addEventListener('click', () => saveBackup(status));
+    get('restore').addEventListener('click', () => file.click());
+    file.addEventListener('change', async () => {
+      const selected = file.files[0];
+      if (!selected) return;
       try {
-        const backup = JSON.parse(await input.files[0].text());
+        const backup = JSON.parse(await selected.text());
         if (backup.version !== 1 || !Array.isArray(backup.sites) || !backup.sites.every(validHostname)) {
           throw new Error('Invalid site backup');
         }
-        const sites = [...new Set([...savedSites(), ...backup.sites])];
-        if (!window.confirm(`Restore ${backup.sites.length} saved sites into this browser? The current list will be merged.`)) return;
-        GM_setValue('savedSites', sites);
-        location.reload();
+        const before = savedSites();
+        const merged = [...new Set([...before, ...backup.sites])];
+        GM_setValue('savedSites', merged);
+        refreshSites();
+        status.textContent = 'Restored ' + (merged.length - before.length) + ' new sites.';
       } catch {
-        window.alert('Could not restore this Full Image Preview backup.');
+        status.textContent = 'Could not restore this Full Image Preview backup.';
+      } finally {
+        file.value = '';
       }
-    }, { once: true });
-    input.click();
-  });
-
-  function validHostname(value) {
-    if (typeof value !== 'string' || !value) return false;
-    return imageUrl(`https://${value}/`)?.hostname === value;
+    });
+    get('close').addEventListener('click', () => dialog.close());
+    dialog.addEventListener('close', () => {
+      host.remove();
+      settingsHost = undefined;
+    });
+    refreshSites();
+    document.documentElement.append(host);
+    dialog.showModal();
   }
-
-  GM_registerMenuCommand('Hover delay', () => {
-    const input = window.prompt(
-      'Enter the preview delay in seconds, from 0 to 10 (for example, 0.5 or 1).',
-      String(GM_getValue('hoverDelaySeconds', 0.3)),
-    );
-    if (input === null) return;
-
-    const normalized = input.trim()
-      .replace(/[\u0660-\u0669]/g, (digit) => String(digit.charCodeAt(0) - 0x0660))
-      .replace(/[\u066B,]/g, '.');
-    const seconds = Number(normalized);
-    if (!normalized || !Number.isFinite(seconds) || seconds < 0 || seconds > 10) {
-      window.alert('Enter a delay between 0 and 10 seconds.');
-      return;
-    }
-    GM_setValue('hoverDelaySeconds', seconds);
-  });
 
   function imageUrl(raw, base = document.baseURI) {
     if (!raw) return null;
@@ -344,10 +449,8 @@
     preview.frame = requestAnimationFrame(showWhileLoading);
   }
 
-  if (!savedSites().includes(site)) return;
-
   document.addEventListener('pointermove', (event) => {
-    if (event.pointerType !== 'mouse') return;
+    if (!enabled || settingsHost || event.pointerType !== 'mouse') return;
     x = event.clientX;
     y = event.clientY;
     if (preview) {
