@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Full Image Preview
 // @namespace    kaser.full-image-preview
-// @version      0.1.6
-// @description  Hover image thumbnails to preview the largest available image. Initial support: IMDb.
-// @match        https://imdb.com/*
-// @match        https://*.imdb.com/*
+// @version      0.2.0
+// @description  Scan and save sites to preview larger images by hovering over thumbnails.
+// @match        http://*/*
+// @match        https://*/*
 // @updateURL    https://raw.githubusercontent.com/kaser4/full-image-preview/main/full-image-preview.meta.js
 // @downloadURL  https://raw.githubusercontent.com/kaser4/full-image-preview/refs/heads/main/full-image-preview.user.js
 // @grant        GM_getValue
@@ -21,6 +21,27 @@
   let preview;
   let x = 0;
   let y = 0;
+  const site = location.hostname;
+  const imdb = /(^|\.)imdb\.com$/i.test(site);
+  const savedSites = () => GM_getValue('savedSites', []);
+
+  GM_registerMenuCommand('Scan this page', () => {
+    const count = [...document.images].filter((img) => isThumbnail(img) && imageCandidates(img).length).length;
+    if (!count) {
+      window.alert('No larger-image candidates found on this page. Try scrolling to load more thumbnails and scan again.');
+      return;
+    }
+    if (!window.confirm(`Found ${count} image candidates on ${site}. Save this site and reload the page?`)) return;
+    GM_setValue('savedSites', [...new Set([...savedSites(), site])]);
+    location.reload();
+  });
+
+  if (savedSites().includes(site)) {
+    GM_registerMenuCommand('Remove this saved site', () => {
+      GM_setValue('savedSites', savedSites().filter((host) => host !== site));
+      location.reload();
+    });
+  }
 
   GM_registerMenuCommand('Hover delay', () => {
     const input = window.prompt(
@@ -40,26 +61,67 @@
     GM_setValue('hoverDelaySeconds', seconds);
   });
 
-  function imageCandidates(img) {
-    const sources = [img.currentSrc, img.getAttribute('src'), img.getAttribute('data-src')];
-    const urls = [];
-    for (const source of sources) {
-      if (!source) continue;
-      const url = new URL(source, document.baseURI);
-      if (url.protocol !== 'https:' ||
-          !/(^|\.)(media-amazon\.com|media-imdb\.com|ssl-images-amazon\.com)$/.test(url.hostname) ||
-          !/^\/images\/[MI]\//.test(url.pathname) ||
-          /nopicture|no-poster|placeholder|sprite/i.test(url.pathname)) continue;
-
-      const original = new URL(url);
-      original.pathname = original.pathname.replace(/\._[^/]+\.(?:jpeg|jpg|png|webp|avif|gif)$/i, '._V1_.jpg');
-      if (original.pathname !== url.pathname) {
-        original.search = '';
-        original.hash = '';
-      }
-      urls.push(original.href, url.href);
+  function imageUrl(raw) {
+    if (!raw) return null;
+    try {
+      const url = new URL(raw, document.baseURI);
+      return /^https?:$/.test(url.protocol) && !url.username && !url.password ? url : null;
+    } catch {
+      return null;
     }
-    return [...new Set(urls)];
+  }
+
+  function largerUrl(source) {
+    const url = new URL(source.href);
+    if (/(^|\.)(media-amazon\.com|media-imdb\.com|ssl-images-amazon\.com|images-amazon\.com)$/i.test(url.hostname)) {
+      if (/^\/images\/M\//.test(url.pathname)) {
+        url.pathname = url.pathname.replace(/\._[^/]+\.(?:jpe?g|png|webp|avif|gif)$/i, '._V1_.jpg');
+      } else if (/^\/images\/I\//.test(url.pathname)) {
+        url.pathname = url.pathname.replace(/\._(?:AC|SX|SY|SL|SS|SR|UL|UX|UY|CR|QL|FM)[^/]*(\.[a-z0-9]+)$/i, '$1');
+      }
+      if (url.pathname !== source.pathname) url.search = '';
+    } else if (url.hostname === 'pbs.twimg.com' && url.pathname.startsWith('/media/')) {
+      url.pathname = url.pathname.replace(/:(?:small|medium|large|thumb|orig|\d+x\d+)$/i, '');
+      url.searchParams.set('name', 'orig');
+    } else {
+      url.pathname = url.pathname.replace(/(\.(?:jpe?g|png|webp|avif))_\d+x\d+[\w.]*/i, '$1');
+    }
+    return url.href !== source.href ? url.href : '';
+  }
+
+  function isThumbnail(img) {
+    return img.width >= 48 && img.height >= 48;
+  }
+
+  function imageCandidates(img) {
+    const sources = [img.currentSrc, img.getAttribute('src'), img.getAttribute('data-src')].map(imageUrl).filter(Boolean);
+    const primary = sources[0];
+    if (primary && /nopicture|no-poster|placeholder|sprite/i.test(primary.pathname)) return [];
+
+    const explicit = ['data-original', 'data-full', 'data-full-src', 'data-zoom-image', 'data-large',
+      'data-hires', 'data-old-hires', 'data-a-hires'].map((name) => imageUrl(img.getAttribute(name)));
+    const link = imageUrl(img.closest('a[href]')?.href);
+    if (link && /\.(?:jpe?g|png|webp|avif|gif|bmp)$/i.test(link.pathname)) explicit.unshift(link);
+
+    const candidates = [...explicit.filter(Boolean).map((url) => url.href), ...sources.map(largerUrl)];
+    const renderedWidth = img.width;
+    const srcsets = [img.getAttribute('srcset'), img.getAttribute('data-srcset')];
+    for (const source of img.closest('picture')?.querySelectorAll('source[srcset]') || []) {
+      if (!source.media || window.matchMedia(source.media).matches) srcsets.push(source.srcset);
+    }
+    const responsive = srcsets.filter(Boolean).flatMap((srcset) =>
+      [...srcset.matchAll(/(?:^|,\s*)(\S+)\s+(\d+(?:\.\d+)?)(w|x)\s*(?=,|$)/g)].map(([, raw, size, unit]) => ({
+        url: imageUrl(raw),
+        width: Number(size) * (unit === 'x' ? renderedWidth : 1),
+      }))).filter(({ url, width }) => url && width > renderedWidth);
+    responsive.sort((a, b) => b.width - a.width);
+    candidates.push(...responsive.map(({ url }) => url.href));
+
+    const larger = [...new Set(candidates.filter((url) => url && url !== primary?.href))];
+    if (larger.length) return [...larger, ...(primary ? [primary.href] : [])];
+    if (primary && imdb && /(^|\.)(media-amazon\.com|media-imdb\.com|ssl-images-amazon\.com)$/i.test(primary.hostname) &&
+        /^\/images\/[MI]\//.test(primary.pathname)) return [primary.href];
+    return primary && img.naturalWidth > renderedWidth ? [primary.href] : [];
   }
 
   function position() {
@@ -90,7 +152,7 @@
     host.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;margin:0;padding:0;border:0;background:transparent;overflow:visible;pointer-events:none;z-index:2147483647;';
     const shadow = host.attachShadow({ mode: 'closed' });
     const image = document.createElement('img');
-    image.alt = img.alt || 'IMDb image preview';
+    image.alt = img.alt || 'Image preview';
     image.style.cssText = 'position:fixed;display:none;max-width:none;max-height:none;pointer-events:auto;cursor:zoom-out;box-shadow:0 4px 30px #0009;';
     let index = 0;
     preview = { host, image, scale: 1 };
@@ -119,6 +181,8 @@
     image.src = urls[index];
   }
 
+  if (!imdb && !savedSites().includes(site)) return;
+
   document.addEventListener('pointermove', (event) => {
     if (event.pointerType !== 'mouse') return;
     x = event.clientX;
@@ -128,7 +192,7 @@
       return;
     }
     const img = document.elementsFromPoint(x, y).find((element) =>
-      element instanceof HTMLImageElement && element.width >= 48 && element.height >= 48);
+      element instanceof HTMLImageElement && isThumbnail(element));
     if (img === target) return;
     clearTimeout(timer);
     target = img;
