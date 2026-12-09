@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Full Image Preview
 // @namespace    kaser.full-image-preview
-// @version      0.1.1
+// @version      0.1.2
 // @description  Hover image thumbnails to preview the largest available image. Initial support: IMDb.
 // @match        https://imdb.com/*
 // @match        https://*.imdb.com/*
@@ -85,10 +85,6 @@
       if (index < urls.length) image.src = urls[index];
       else close();
     });
-    image.addEventListener('click', (event) => {
-      event.stopPropagation();
-      close();
-    });
     image.addEventListener('wheel', (event) => {
       if (preview?.image !== image || !image.naturalWidth) return;
       event.preventDefault();
@@ -123,6 +119,13 @@
       if (urls.length) show(img, urls);
     }, 300);
   }, { passive: true });
+
+  document.addEventListener('click', (event) => {
+    if (!preview) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    close();
+  }, true);
 
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') close();
