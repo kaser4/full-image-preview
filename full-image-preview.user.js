@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Full Image Preview
 // @namespace    kaser.full-image-preview
-// @version      0.1.3
+// @version      0.1.4
 // @description  Hover image thumbnails to preview the largest available image. Initial support: IMDb.
 // @match        https://imdb.com/*
 // @match        https://*.imdb.com/*
@@ -22,19 +22,19 @@
   let x = 0;
   let y = 0;
 
-  GM_registerMenuCommand('وقت ظهور الصورة / Hover delay', () => {
+  GM_registerMenuCommand('Hover delay', () => {
     const input = window.prompt(
-      'كم ثانية ينتظر السكربت قبل عرض الصورة؟ اختر من 0 إلى 10، مثل 0.5 أو 1.',
+      'Enter the preview delay in seconds, from 0 to 10 (for example, 0.5 or 1).',
       String(GM_getValue('hoverDelaySeconds', 0.3)),
     );
     if (input === null) return;
 
     const normalized = input.trim()
-      .replace(/[٠-٩]/g, (digit) => '٠١٢٣٤٥٦٧٨٩'.indexOf(digit))
-      .replace(/[٫,]/g, '.');
+      .replace(/[\u0660-\u0669]/g, (digit) => String(digit.charCodeAt(0) - 0x0660))
+      .replace(/[\u066B,]/g, '.');
     const seconds = Number(normalized);
     if (!normalized || !Number.isFinite(seconds) || seconds < 0 || seconds > 10) {
-      window.alert('أدخل وقتًا من 0 إلى 10 ثوانٍ.');
+      window.alert('Enter a delay between 0 and 10 seconds.');
       return;
     }
     GM_setValue('hoverDelaySeconds', seconds);
