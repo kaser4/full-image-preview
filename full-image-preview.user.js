@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Full Image Preview
 // @namespace    kaser.full-image-preview
-// @version      0.2.3
+// @version      0.2.4
 // @description  Scan and save sites to preview larger images by hovering over thumbnails.
 // @match        http://*/*
 // @match        https://*/*
@@ -98,7 +98,21 @@
   }
 
   function isThumbnail(img) {
-    return img.width >= 48 && img.height >= 48;
+    return img.width >= 32 && img.height >= 32;
+  }
+
+  function sizedImageUrls(img) {
+    const raw = img.getAttribute('data-a-dynamic-image');
+    if (!raw) return [];
+    try {
+      return Object.entries(JSON.parse(raw))
+        .filter(([, size]) => Array.isArray(size) && size.length === 2 && size.every((value) => Number.isFinite(value) && value > 0))
+        .sort(([, a], [, b]) => b[0] * b[1] - a[0] * a[1])
+        .map(([url]) => imageUrl(url))
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
   }
 
   function imageCandidates(img) {
@@ -107,11 +121,13 @@
     if (primary && /nopicture|no-poster|placeholder|sprite/i.test(primary.pathname)) return [];
 
     const explicit = ['data-original', 'data-full', 'data-full-src', 'data-zoom-image', 'data-large',
-      'data-hires', 'data-old-hires', 'data-a-hires'].map((name) => imageUrl(img.getAttribute(name)));
+      'data-hires', 'data-old-hires', 'data-a-hires', 'data-zoom-hires', 'data-hires-replacement']
+      .map((name) => imageUrl(img.getAttribute(name)));
     const link = imageUrl(img.closest('a[href]')?.href);
     if (link && /\.(?:jpe?g|png|webp|avif|gif|bmp)$/i.test(link.pathname)) explicit.unshift(link);
 
-    const candidates = [...explicit.filter(Boolean).map((url) => url.href), ...sources.map(largerUrl)];
+    const candidates = [...explicit.filter(Boolean).map((url) => url.href), ...sources.map(largerUrl),
+      ...sizedImageUrls(img).map((url) => url.href)];
     const renderedWidth = img.width;
     const srcsets = [img.getAttribute('srcset'), img.getAttribute('data-srcset')];
     for (const source of img.closest('picture')?.querySelectorAll('source[srcset]') || []) {
@@ -149,6 +165,7 @@
 
   function close() {
     clearTimeout(timer);
+    if (preview?.frame) cancelAnimationFrame(preview.frame);
     preview?.host.remove();
     preview = undefined;
   }
@@ -161,6 +178,10 @@
     const image = document.createElement('img');
     image.alt = img.alt || 'Image preview';
     image.style.cssText = 'position:fixed;display:none;max-width:none;max-height:none;pointer-events:auto;cursor:zoom-out;box-shadow:0 4px 30px #0009;';
+    const loading = document.createElement('span');
+    loading.setAttribute('role', 'status');
+    loading.textContent = 'Loading image...';
+    loading.style.cssText = 'position:fixed;top:16px;left:50%;transform:translateX(-50%);padding:8px 12px;border-radius:6px;background:#202124;color:#fff;font:14px system-ui,sans-serif;pointer-events:none;';
     let index = 0;
     const thumbnailWidth = img.naturalWidth || img.width;
     const thumbnailHeight = img.naturalHeight || img.height;
@@ -168,22 +189,36 @@
     preview = { host, image, scale: 1 };
     function tryNext() {
       if (preview?.image !== image) return;
+      image.style.display = 'none';
       index += 1;
       if (index < urls.length) image.src = urls[index];
       else close();
     }
-    image.addEventListener('load', () => {
-      if (preview?.image !== image) return;
-      const larger = image.naturalWidth * image.naturalHeight > thumbnailWidth * thumbnailHeight;
+    function hasLargerImage() {
       const candidate = imageUrl(urls[index]);
       const imdbOriginal = imdb && isImdbImage(candidate) &&
         (candidate.href === displayedSource || /\._V1_\.jpg$/i.test(candidate.pathname));
-      if (!larger && !imdbOriginal) {
+      return image.naturalWidth > 0 && (imdbOriginal ||
+        image.naturalWidth * image.naturalHeight > thumbnailWidth * thumbnailHeight);
+    }
+    function revealImage() {
+      position();
+      image.style.display = 'block';
+    }
+    function showWhileLoading() {
+      if (preview?.image !== image) return;
+      if (!image.complete && hasLargerImage()) revealImage();
+      preview.frame = requestAnimationFrame(showWhileLoading);
+    }
+    image.addEventListener('load', () => {
+      if (preview?.image !== image) return;
+      if (!hasLargerImage()) {
         tryNext();
         return;
       }
-      position();
-      image.style.display = 'block';
+      cancelAnimationFrame(preview.frame);
+      loading.remove();
+      revealImage();
     });
     image.addEventListener('error', tryNext);
     image.addEventListener('wheel', (event) => {
@@ -194,10 +229,11 @@
       position();
     }, { passive: false });
 
-    shadow.append(image);
+    shadow.append(image, loading);
     document.body.append(host);
     if (typeof host.showPopover === 'function') host.showPopover();
     image.src = urls[index];
+    preview.frame = requestAnimationFrame(showWhileLoading);
   }
 
   if (!imdb && !savedSites().includes(site)) return;
