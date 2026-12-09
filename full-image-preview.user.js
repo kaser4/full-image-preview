@@ -1,13 +1,15 @@
 // ==UserScript==
 // @name         Full Image Preview
 // @namespace    kaser.full-image-preview
-// @version      0.1.2
+// @version      0.1.3
 // @description  Hover image thumbnails to preview the largest available image. Initial support: IMDb.
 // @match        https://imdb.com/*
 // @match        https://*.imdb.com/*
 // @updateURL    https://raw.githubusercontent.com/kaser4/full-image-preview/main/full-image-preview.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaser4/full-image-preview/main/full-image-preview.user.js
-// @grant        none
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
 // @noframes
 // ==/UserScript==
 
@@ -19,6 +21,24 @@
   let preview;
   let x = 0;
   let y = 0;
+
+  GM_registerMenuCommand('وقت ظهور الصورة / Hover delay', () => {
+    const input = window.prompt(
+      'كم ثانية ينتظر السكربت قبل عرض الصورة؟ اختر من 0 إلى 10، مثل 0.5 أو 1.',
+      String(GM_getValue('hoverDelaySeconds', 0.3)),
+    );
+    if (input === null) return;
+
+    const normalized = input.trim()
+      .replace(/[٠-٩]/g, (digit) => '٠١٢٣٤٥٦٧٨٩'.indexOf(digit))
+      .replace(/[٫,]/g, '.');
+    const seconds = Number(normalized);
+    if (!normalized || !Number.isFinite(seconds) || seconds < 0 || seconds > 10) {
+      window.alert('أدخل وقتًا من 0 إلى 10 ثوانٍ.');
+      return;
+    }
+    GM_setValue('hoverDelaySeconds', seconds);
+  });
 
   function imageCandidates(img) {
     const sources = [img.currentSrc, img.getAttribute('src'), img.getAttribute('data-src')];
@@ -117,7 +137,7 @@
       if (!img.isConnected || !document.elementsFromPoint(x, y).includes(img)) return;
       const urls = imageCandidates(img);
       if (urls.length) show(img, urls);
-    }, 300);
+    }, Math.round(GM_getValue('hoverDelaySeconds', 0.3) * 1000));
   }, { passive: true });
 
   document.addEventListener('click', (event) => {
