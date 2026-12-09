@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Full Image Preview
 // @namespace    kaser.full-image-preview
-// @version      0.2.1
+// @version      0.2.2
 // @description  Scan and save sites to preview larger images by hovering over thumbnails.
 // @match        http://*/*
 // @match        https://*/*
@@ -85,6 +85,7 @@
       url.searchParams.set('name', 'orig');
     } else {
       url.pathname = url.pathname.replace(/(\.(?:jpe?g|png|webp|avif))_\d+x\d+[\w.]*/i, '$1');
+      url.pathname = url.pathname.replace(/\/th_([^/]+\.(?:jpe?g|png|webp|avif|gif))$/i, '/$1');
     }
     return url.href !== source.href ? url.href : '';
   }
