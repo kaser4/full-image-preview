@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Full Image Preview
 // @namespace    kaser.full-image-preview
-// @version      0.2.0
+// @version      0.2.1
 // @description  Scan and save sites to preview larger images by hovering over thumbnails.
 // @match        http://*/*
 // @match        https://*/*
@@ -31,7 +31,7 @@
       window.alert('No larger-image candidates found on this page. Try scrolling to load more thumbnails and scan again.');
       return;
     }
-    if (!window.confirm(`Found ${count} image candidates on ${site}. Save this site and reload the page?`)) return;
+    if (!window.confirm(`Found ${count} possible larger-image links on ${site}. Image sizes are checked when you hover. Save this site and reload the page?`)) return;
     GM_setValue('savedSites', [...new Set([...savedSites(), site])]);
     location.reload();
   });
@@ -118,10 +118,10 @@
     candidates.push(...responsive.map(({ url }) => url.href));
 
     const larger = [...new Set(candidates.filter((url) => url && url !== primary?.href))];
-    if (larger.length) return [...larger, ...(primary ? [primary.href] : [])];
+    if (larger.length) return larger;
     if (primary && imdb && /(^|\.)(media-amazon\.com|media-imdb\.com|ssl-images-amazon\.com)$/i.test(primary.hostname) &&
         /^\/images\/[MI]\//.test(primary.pathname)) return [primary.href];
-    return primary && img.naturalWidth > renderedWidth ? [primary.href] : [];
+    return [];
   }
 
   function position() {
@@ -155,18 +155,27 @@
     image.alt = img.alt || 'Image preview';
     image.style.cssText = 'position:fixed;display:none;max-width:none;max-height:none;pointer-events:auto;cursor:zoom-out;box-shadow:0 4px 30px #0009;';
     let index = 0;
+    const thumbnailWidth = img.naturalWidth || img.width;
+    const thumbnailHeight = img.naturalHeight || img.height;
+    const displayedSource = imageUrl(img.currentSrc || img.getAttribute('src'))?.href;
     preview = { host, image, scale: 1 };
-    image.addEventListener('load', () => {
-      if (preview?.image !== image) return;
-      position();
-      image.style.display = 'block';
-    });
-    image.addEventListener('error', () => {
+    function tryNext() {
       if (preview?.image !== image) return;
       index += 1;
       if (index < urls.length) image.src = urls[index];
       else close();
+    }
+    image.addEventListener('load', () => {
+      if (preview?.image !== image) return;
+      const larger = image.naturalWidth * image.naturalHeight > thumbnailWidth * thumbnailHeight;
+      if (!larger && !(imdb && urls[index] === displayedSource)) {
+        tryNext();
+        return;
+      }
+      position();
+      image.style.display = 'block';
     });
+    image.addEventListener('error', tryNext);
     image.addEventListener('wheel', (event) => {
       if (preview?.image !== image || !image.naturalWidth) return;
       event.preventDefault();
