@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Full Image Preview
 // @namespace    kaser.full-image-preview
-// @version      0.3.6
+// @version      0.3.7
 // @description  Scan and save sites to preview larger images by hovering over thumbnails.
 // @match        http://*/*
 // @match        https://*/*
@@ -36,7 +36,7 @@
   let scanning = false;
   let enabled = savedSites().includes(site);
   const verifiedImages = new WeakMap();
-  GM_registerMenuCommand('Scan this page', scanPage);
+  GM_registerMenuCommand('Scan this page', () => { void scanPage(); });
   GM_registerMenuCommand('Settings', openSettings);
 
   function showScanHint(message, duration = 5500) {
@@ -77,10 +77,16 @@
         else if (page) linked.push({ img, urls, page });
       }
       const sample = [...controls.slice(0, 4), ...direct, ...linked, ...controls.slice(4)].slice(0, 8);
-      const signal = AbortSignal.timeout(15000);
-      const results = await Promise.all(sample.map((item) => verifyThumbnail(item, signal)));
-      const verified = results.filter(Boolean).length;
+      const results = await withDeadline(null, 15000, (signal) =>
+        Promise.allSettled(sample.map((item) => verifyThumbnail(item, signal))));
+      const verified = results.filter((result) => result.status === 'fulfilled' && result.value).length;
       if (!verified) {
+        const error = results.find((result) => result.status === 'rejected');
+        if (error) {
+          console.warn('Full Image Preview: could not verify a thumbnail.', error.reason);
+          showScanHint('An image check failed. No larger image was verified.');
+          return;
+        }
         showScanHint(sample.length ? 'No larger image verified in ' + sample.length + ' checked thumbnails.'
           : 'No image links found on this page.');
         return;
@@ -89,10 +95,25 @@
       enabled = true;
       refreshSettings?.();
       showScanHint('Saved ' + site + '. Verified larger images: ' + verified + ' of ' + sample.length + ' checked.');
-    } catch {
+    } catch (error) {
+      console.warn('Full Image Preview: scan failed.', error);
       showScanHint('Could not finish scanning this page.');
     } finally {
       scanning = false;
+    }
+  }
+
+  async function withDeadline(parent, milliseconds, operation) {
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    if (parent?.aborted) abort();
+    else parent?.addEventListener('abort', abort, { once: true });
+    const deadline = setTimeout(abort, milliseconds);
+    try {
+      return await operation(controller.signal);
+    } finally {
+      clearTimeout(deadline);
+      parent?.removeEventListener('abort', abort);
     }
   }
 
@@ -275,6 +296,10 @@
     return img.width >= 32 && img.height >= 32;
   }
 
+  function isImageElement(element) {
+    return element?.localName === 'img' && element.namespaceURI === 'http://www.w3.org/1999/xhtml';
+  }
+
   function sizedImageUrls(img) {
     const raw = img.getAttribute('data-a-dynamic-image');
     if (!raw) return [];
@@ -373,7 +398,7 @@
             resolve(body);
           };
           const abort = () => {
-            request?.abort();
+            request?.abort?.();
             complete('');
           };
           signal.addEventListener('abort', abort, { once: true });
@@ -391,10 +416,10 @@
       if (linkedPages.size >= 12) linkedPages.delete(linkedPages.keys().next().value);
       linkedPages.set(url, doc);
     }
-    const thumb = img instanceof HTMLImageElement ? imageUrl(img.currentSrc || img.getAttribute('src')) : null;
+    const thumb = isImageElement(img) ? imageUrl(img.currentSrc || img.getAttribute('src')) : null;
     const records = readImageRecords(doc, url);
     const matched = thumb && records.get(assetKey(thumb));
-    const images = isImageViewer(imageUrl(url)) || !(img instanceof HTMLImageElement)
+    const images = isImageViewer(imageUrl(url)) || !isImageElement(img)
       ? [...doc.querySelectorAll('img#imageid, img#image, img.image-img, img.image-center, img.pic, img.image.img-fluid, [data-toggle="full"] img, main figure img:only-child')]
           .map((element) => imageUrl(element.getAttribute('src'), url)?.href).filter(Boolean)
       : [];
@@ -408,7 +433,7 @@
   }
 
   function isLargerImage(img, source, image, url) {
-    if (!(img instanceof HTMLImageElement)) return image.naturalWidth >= 32 && image.naturalHeight >= 32;
+    if (!isImageElement(img)) return image.naturalWidth >= 32 && image.naturalHeight >= 32;
     const candidate = imageUrl(url);
     const canonical = source && candidate?.href === largerUrl(source) && /\._V1_\.jpg$/i.test(candidate.pathname);
     return image.naturalWidth > 0 && (canonical ||
@@ -465,7 +490,7 @@
     async function checkPage() {
       if (!page || signal.aborted) return false;
       try {
-        return await check(await readLinkedImages(page, img, AbortSignal.any([signal, AbortSignal.timeout(4000)])));
+        return await check(await withDeadline(signal, 4000, (pageSignal) => readLinkedImages(page, img, pageSignal)));
       } catch {
         return false;
       }
@@ -556,6 +581,7 @@
     preview = { host, image, scale: 1, controller };
     let checkedPage = false;
     let retried = false;
+    let rejectedSize = false;
     function loadCurrent(withoutReferrer = false) {
       retried = withoutReferrer;
       image.referrerPolicy = withoutReferrer ? 'no-referrer' : '';
@@ -564,13 +590,14 @@
     }
     function showFailure() {
       close();
-      showScanHint('Could not load a larger image.');
+      showScanHint(rejectedSize ? 'Only thumbnail-size images were available.' :
+        urls.length ? 'The larger image could not be loaded.' : 'No full-size image link found.');
     }
     async function linkedCandidates() {
       if (!page || checkedPage) return [];
       checkedPage = true;
       try {
-        const linked = await readLinkedImages(page, img, AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]));
+        const linked = await withDeadline(controller.signal, 5000, (signal) => readLinkedImages(page, img, signal));
         return linked.filter((url) => url !== source?.href);
       } catch {
         return [];
@@ -606,6 +633,7 @@
       if (preview?.image !== image) return;
       clearTimeout(preview.loadTimer);
       if (!hasLargerImage()) {
+        rejectedSize = true;
         tryNext();
         return;
       }
@@ -658,16 +686,16 @@
       position();
       return;
     }
-    const elements = document.elementsFromPoint(x, y);
+    const elements = Array.from(document.elementsFromPoint(x, y));
     const control = pictureControl(elements[0]?.closest(pictureControlSelector));
     const img = control?.img || elements.find((element) =>
-      element instanceof HTMLImageElement && isThumbnail(element));
+      isImageElement(element) && isThumbnail(element));
     if (img === target) return;
     clearTimeout(timer);
     target = img;
     if (!img) return;
     timer = setTimeout(() => {
-      if (!img.isConnected || !document.elementsFromPoint(x, y).some((element) => img.contains(element))) return;
+      if (!img.isConnected || !Array.from(document.elementsFromPoint(x, y)).some((element) => img.contains(element))) return;
       const urls = control ? control.urls : imageCandidates(img);
       const page = control ? control.page : linkedPage(img);
       if (urls.length || page) show(img, urls, page);
